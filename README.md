@@ -203,7 +203,11 @@ scripts/            build, installers, integration tests, benchmarks
 tests/fixtures/     static payload and TCP echo server for integration tests
 ```
 
-Vendored `lib/oci` and `lib/bpack` are from `anomalyco/bpack` (MIT, see `LICENSE.bpack`) with small local patches for Blood 0.0.25 and `prepare_run`; `pkg/` is copied from Blood `v0.0.25`.
+Vendored `lib/oci` and `lib/bpack` are from `anomalyco/bpack` (MIT, see `LICENSE.bpack`) with small local patches for Blood 0.0.25 and `prepare_run`; `pkg/` is copied from Blood `v0.0.25` (MIT, see `LICENSE.blood`). Project Wycheproof test vectors in `pkg/tls/` carry Apache 2.0 attribution in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+
+## License
+
+`husk` is released under the MIT License; see [`LICENSE`](LICENSE). Third-party attribution and license texts are in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 
 ## Current limitations
 

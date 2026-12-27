@@ -3,7 +3,7 @@
 ## Project shape
 - Blood 0.0.25 workspace (`workspace.blood`). CLI/lifecycle/daemon: `apps/husk/`; runtime namespace/launcher/init: `lib/runtime/`.
 - Reuse vendored `lib/bpack`/`lib/oci` from `anomalyco/bpack` for image, OCI, and build logic; `pkg/` is copied from Blood 0.0.25. Keep local patches compatible with Blood 0.0.25.
-- `README.md` is the concise user/API/CLI reference; `DOCKER_COMPARISON.md` tracks Docker feature gaps; `NOTES.md` tracks open hardening/network follow-ups. Keep them current when behavior changes. `assets/` holds branding; `artifacts/` is ignored review output and must not be committed.
+- `README.md` is the concise user/API/CLI reference; `DOCKER_COMPARISON.md` tracks Docker feature gaps; `NOTES.md` tracks open hardening/network follow-ups. Keep them current when behavior changes. `LICENSE` covers husk, `LICENSE.bpack`/`LICENSE.blood` cover vendored code, and `THIRD-PARTY-NOTICES.md` records attribution. `assets/` holds branding; `artifacts/` is ignored review output and must not be committed.
 
 ## Build and verify
 ```sh
