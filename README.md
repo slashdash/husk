@@ -6,6 +6,8 @@
 
 Image pulling, OCI storage, and Dockerfile builds reuse vendored [`anomalyco/bpack`](https://github.com/anomalyco/bpack) (`lib/bpack`, `lib/oci`). Namespaces, overlay rootfs, PID 1 init, lifecycle, networking, the optional Docker-compatible daemon, deploys, and proxy live in `lib/runtime` and `apps/husk`.
 
+`husk` is an independent project and is not affiliated with or endorsed by Docker, Inc., Anomaly, or the Blood project.
+
 > Status: early `0.1.0` release. Treat untrusted images/builds and hostile multi-tenant workloads as unsupported.
 
 ## Quick start

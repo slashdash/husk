@@ -1,6 +1,6 @@
 # husk vs Docker
 
-Capability map for `husk` `0.1.0` (Linux x86-64) against single-host Docker Engine/CLI. This is not a Docker parity claim: `husk` is a native Blood-written runtime with an optional Docker-compatible Unix-socket daemon.
+Capability map for `husk` `0.1.0` (Linux x86-64) against single-host Docker Engine/CLI. This is not a Docker parity claim: `husk` is a native Blood-written runtime with an optional Docker-compatible Unix-socket daemon. `husk` is independent and not affiliated with or endorsed by Docker, Inc., Anomaly, or the Blood project.
 
 Legend: **Yes** = implemented and exercised; **Partial** = useful subset with caveats; **No** = not implemented.
 
