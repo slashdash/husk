@@ -1,0 +1,165 @@
+namespace bpack
+
+/// Avoid rewriting a warm layout. The filename alone is not proof: the
+/// previous file may have been truncated, replaced, or edited in place.
+fn same_bytes(path: str, expected: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) || st.len != expected.len() { return false }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let buf = std.bytes.Bytes.with_capacity(if st.len > 262144 { 262144 } else { st.len })
+    let at: u64 = 0
+    loop {
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0 { return at == expected.len() }
+        if n > expected.len() - at || !std.bytes.eq(buf.view_of(), expected[at..at + n]) { return false }
+        at += n
+        buf.clear()
+    }
+}
+
+fn put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !same_bytes(path, bytes.view_of())? { std.sys.Fs.write(path, bytes)? }
+}
+
+/// Write the index last: a failed export cannot replace a good tag with a
+/// reference to an incomplete layer. Blob filenames are their SHA-256 hashes.
+fn store_image(opts: oci.Options, layer: Vec<u8>, image: oci.Image, dir: str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let base = "$dir/blobs/sha256"
+    std.sys.Fs.make_dir_all(base)?
+    put("$base/${image.id}", layer)?
+    put("$base/${image.cid}", std.bytes.of_str(image.config))?
+    put("$base/${image.mid}", std.bytes.of_str(image.manifest))?
+    put("$dir/oci-layout", std.bytes.of_str(oci.LAYOUT))?
+    put("$dir/index.json", std.bytes.of_str(oci.image_index(opts.tag, image.mid, image.manifest.len())))?
+}
+
+fn same_file_hash(path: str, id: str, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) || st.len != size { return false }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let h = std.crypto.Sha256.new()
+    let read: u64 = 0
+    while read < size {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk)?
+        if n == 0 || n > size - read { return false }
+        h.update(chunk.view_of())
+        read += n
+    }
+    std.enc.hex_32(h.finish()) == id
+}
+
+fn install_layer_file(src: str, dst: str, id: str, size: u64) needs { std.sys.Fs, std.os.Libc } fails { oci.Invalid, std.sys.IoError } {
+    if same_file_hash(dst, id, size)? { return }
+    if std.sys.Fs.exists(dst)? { std.sys.Fs.remove(dst)? }
+    try {
+        std.sys.Fs.rename(src, dst)?
+    } catch {
+        err => {
+            let parent = std.path.parent(dst) ?? fail oci.Invalid { why: "missing blob directory" }
+            let temp = temp_root(parent)?
+            defer { let _ = try std.sys.Fs.remove_tree(temp) }
+            let staged = "$temp/blob"
+            let _ = std.sys.Fs.copy_file_with(src, staged, std.sys.CopyOptions {})?
+            std.sys.Fs.rename(staged, dst)?
+            let _ = err
+        },
+    }
+}
+
+/// Publish an OCI image from a layer file without loading it into memory.
+fn store_image_file(opts: oci.Options, layer_path: str, image: oci.Image, size: u64, dir: str)
+    needs { std.sys.Fs, std.os.Libc } fails { oci.Invalid, std.sys.IoError }
+{
+    let base = "$dir/blobs/sha256"
+    std.sys.Fs.make_dir_all(base)?
+    install_layer_file(layer_path, "$base/${image.id}", image.id, size)?
+    put("$base/${image.cid}", std.bytes.of_str(image.config))?
+    put("$base/${image.mid}", std.bytes.of_str(image.manifest))?
+    put("$dir/oci-layout", std.bytes.of_str(oci.LAYOUT))?
+    put("$dir/index.json", std.bytes.of_str(oci.image_index(opts.tag, image.mid, image.manifest.len())))?
+}
+
+fn copy_layer_to_sink(fd: std.os.Fd, path: str, size: u64) needs { std.sys.Fs } fails { oci.Invalid, std.sys.IoError } {
+    let src = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move src)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let read: u64 = 0
+    while read < size {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(src, mut chunk)?
+        if n == 0 || n > size - read { fail oci.Invalid { why: "layer changed during archive: $path" } }
+        std.sys.Fs.write_all(fd, chunk.view_of())?
+        read += n
+    }
+    chunk.clear()
+    if std.sys.Fs.read_some(src, mut chunk)? != 0 { fail oci.Invalid { why: "layer changed during archive: $path" } }
+}
+
+/// Stream an OCI/Docker archive from a layer file, bounded to 64 KiB buffers.
+fn assemble_file(opts: oci.Options, layer_path: str, id: str, size: u64, image: oci.Image, path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, oci.Invalid }
+{
+    let out = oci.archive_header_parts(opts, id, size, image)?
+    let end: Vec<u8> = []
+    oci.finish_tar(mut end)
+    if path == "" {
+        std.sys.Stdio.write_out(out.view_of())?
+        let src = std.sys.Fs.open(layer_path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move src)
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let read: u64 = 0
+        while read < size {
+            chunk.clear()
+            let n = std.sys.Fs.read_some(src, mut chunk)?
+            if n == 0 || n > size - read { fail oci.Invalid { why: "layer changed during archive: $layer_path" } }
+            std.sys.Stdio.write_out(chunk.view_of())?
+            read += n
+        }
+        chunk.clear()
+        if std.sys.Fs.read_some(src, mut chunk)? != 0 { fail oci.Invalid { why: "layer changed during archive: $layer_path" } }
+        std.sys.Stdio.write_out(end.view_of())?
+        return
+    }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    try {
+        std.sys.Fs.write_all(fd, out.view_of())?
+        copy_layer_to_sink(fd, layer_path, size)?
+        std.sys.Fs.write_all(fd, end.view_of())?
+    } catch {
+        e => { let _ = try std.sys.Fs.close(move fd); fail e },
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Emit both OCI and Docker indices over the same payload, without copying it again.
+fn assemble(opts: oci.Options, layer: Vec<u8>, image: oci.Image, path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, oci.Invalid }
+{
+    let out = oci.archive_header(opts, layer, image)?
+    // The nested layer is already a complete block-aligned tar.
+    let end: Vec<u8> = []
+    oci.finish_tar(mut end)
+    if path == "" {
+        std.sys.Stdio.write_out(out.view_of())?
+        std.sys.Stdio.write_out(layer.view_of())?
+        std.sys.Stdio.write_out(end.view_of())?
+    } else {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        try {
+            std.sys.Fs.write_all(fd, out.view_of())?
+            std.sys.Fs.write_all(fd, layer.view_of())?
+            std.sys.Fs.write_all(fd, end.view_of())?
+        } catch {
+            e => { let _ = try std.sys.Fs.close(move fd); fail e },
+        }
+        std.sys.Fs.close(move fd)?
+    }
+}

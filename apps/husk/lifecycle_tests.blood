@@ -1,0 +1,59 @@
+namespace husk
+
+test "orphaned container state is recovered and its process is stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock.Live } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "husk-recover")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all(home)?
+        let name = "crashed"
+        let dir = container_path(home, name)
+        std.sys.Fs.make_dir_all(dir)?
+        save_config(dir, ContainerConfig { name: name.clone(), image: "img", network: "none" })?
+
+        let fds = std.sys.PipePair { read: -1, write: -1 }
+        let _ = runtime.Linux.pair(1, 0x80001, 0, mut fds) ?? -1
+        let child = runtime.fork_process()?
+        if child == 0 {
+            let _ = runtime.Linux.close(fds.write)
+            let buf: [u8; 1] = [0; 1]
+            let _ = runtime.Linux.read(fds.read, mut buf) ?? 0
+            runtime.exit_process(0)
+            return
+        }
+        let _ = runtime.Linux.close(fds.read)
+        let target = runtime.capture_process(child)
+        save_state(dir, ContainerState {
+            status: "running",
+            pid: target.pid.to_i64(),
+            exit_code: 0,
+            error: "",
+            pid_start: target.start,
+            pid_boot: target.boot.clone(),
+        })?
+        // A supervisor marker that names an already-dead process models SIGKILL
+        // of the supervisor while the container process is still running.
+        runtime.write_process_id_file(container_supervisor_file(dir), runtime.ProcessId { pid: 2147483000, start: 1, boot: "" })?
+        let recovered = reconcile_container(home, dir)
+        assert recovered.status == "exited" && recovered.exit_code == 255
+        assert recovered.pid == 0
+        assert !runtime.process_alive_id(target)
+        let _ = runtime.try_wait_process(child)
+        let _ = runtime.Linux.close(fds.write)
+    }
+}
+
+test "live supervisor prevents orphan recovery" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock.Live } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "husk-live")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        std.sys.Fs.make_dir_all(home)?
+        let dir = container_path(home, "live")
+        std.sys.Fs.make_dir_all(dir)?
+        save_config(dir, ContainerConfig { name: "live", image: "img", network: "none" })?
+        let own = runtime.capture_process(runtime.Linux.pid())
+        runtime.write_process_id_file(container_supervisor_file(dir), own)?
+        save_state(dir, ContainerState { status: "running", pid: 2147483000, pid_start: 1 })?
+        let state = reconcile_container(home, dir)
+        assert state.status == "running" && state.pid == 2147483000
+    }
+}

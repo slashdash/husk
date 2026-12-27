@@ -1,0 +1,2472 @@
+namespace husk
+
+const API_VERSION: str = "1.45"
+
+struct HttpRequest {
+    method: str = ""
+    path: str = ""
+    raw_query: str = ""
+    query: Map<str, str> = Map.new()
+    headers: Map<str, str> = Map.new()
+    body: Vec<u8> = []
+}
+
+fn hex_digit(c: u8) -> i32 {
+    if c >= 48 && c <= 57 { return c.to_i32() - 48 }
+    if c >= 97 && c <= 102 { return c.to_i32() - 97 + 10 }
+    if c >= 65 && c <= 70 { return c.to_i32() - 65 + 10 }
+    -1
+}
+
+fn percent_decode(raw: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' && i + 2 < raw.len() {
+            let hi = hex_digit(raw.byte(i + 1))
+            let lo = hex_digit(raw.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        if c == '+' { out.push(' ') } else { out.push(c) }
+        i += 1
+    }
+    out.into_str() ?? raw.clone()
+}
+
+fn parse_query(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if raw == "" { return out }
+    for part in raw.split("&") {
+        if part == "" { continue }
+        let pair = part.split_once("=") ?? std.text.Pair { before: part.clone(), after: "" }
+        out.insert(percent_decode(pair.before), percent_decode(pair.after))
+    }
+    out
+}
+
+fn parse_query_values(raw: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw == "" { return out }
+    for part in raw.split("&") {
+        if part == "" { continue }
+        let pair = part.split_once("=") ?? std.text.Pair { before: part.clone(), after: "" }
+        if percent_decode(pair.before) == key { out.push(percent_decode(pair.after)) }
+    }
+    out
+}
+
+fn sleep_ms(ms: u64) needs { std.sys.SleepSys } {
+    let _ = std.sys.SleepSys.usleep((ms * 1000).to_i32())
+}
+
+fn sock_write(fd: i32, text: str) -> bool needs { runtime.Linux } {
+    runtime.write_all_fd(fd, text)
+}
+
+fn find_header_end(raw: [u8]) -> i64 {
+    if raw.len() < 4 { return -1 }
+    for i in 0..raw.len() - 3 {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+fn find_crlf_from(raw: [u8], start: u64) -> i64 {
+    if raw.len() < 2 || start + 2 > raw.len() { return -1 }
+    for i in start..raw.len() - 1 {
+        if raw[i] == '\r' && raw[i + 1] == '\n' { return i.to_i64() }
+    }
+    -1
+}
+
+fn parse_hex(text: str) -> Option<u64> {
+    if text == "" { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = if c >= '0' && c <= '9' { (c - 48).to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 87).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 55).to_u64() }
+            else { return .None }
+        if value > 0x0fffffffffffffff { return .None }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+fn valid_request_line(line: str) -> bool {
+    let words = line.split(" ")
+    if words.len() != 3 || words[1] == "" { return false }
+    if words[2] != "HTTP/1.1" && words[2] != "HTTP/1.0" { return false }
+    http.is_valid_header(words[0], words[1]) && !words[1].contains("\t")
+}
+
+fn valid_host_header(value: str) -> bool {
+    value != "" && !value.contains(" ") && !value.contains("\t") && !value.contains(",")
+}
+
+fn http_length(value: str) -> Option<u64> {
+    if value == "" { return .None }
+    for i in 0..value.len() {
+        if value.byte(i) < '0' || value.byte(i) > '9' { return .None }
+    }
+    .Some(std.text.parse_u64(value) ?? return .None)
+}
+
+fn query_bool(query: Map<str, str>, key: str) -> bool {
+    let value = query.get(key) ?? ""
+    value == "1" || value == "true"
+}
+
+fn header_value(headers: Map<str, str>, key: str) -> str {
+    headers.get(key) ?? ""
+}
+
+const MAX_REQUEST_HEAD_BYTES: u64 = 65536
+const MAX_REQUEST_HEADERS: u64 = 256
+const MAX_CHUNK_LINE_BYTES: u64 = 1024
+const DEFAULT_MAX_REQUEST_BODY: u64 = 268435456
+
+fn max_request_body() -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("HUSK_MAX_REQUEST_BYTES") ?? ""
+    if raw == "" { return DEFAULT_MAX_REQUEST_BODY }
+    let n = std.text.parse_u64(raw.trim()) ?? return DEFAULT_MAX_REQUEST_BODY
+    if n == 0 || n > 0x7fffffffffffffff { return DEFAULT_MAX_REQUEST_BODY }
+    n
+}
+
+fn read_request(fd: i32) -> Option<HttpRequest> needs { std.sys.Env, runtime.Linux } {
+    let max_body = max_request_body()
+    let raw: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    let header_end: i64 = -1
+    let head_deadline = std.perf.now_ns() + HEADER_TIMEOUT_NS
+    loop {
+        if !readable_until(fd, head_deadline) { return .None }
+        let n = runtime.Linux.read(fd, mut buf) ?? return .None
+        if n <= 0 { return .None }
+        let start = if raw.len() > 3 { raw.len() - 3 } else { 0 }
+        raw.push_bytes(buf[0..n.to_u64()])
+        header_end = find_header_end(raw.view_of()[start..raw.len()])
+        if header_end >= 0 { header_end += start.to_i64(); break }
+        if raw.len() > MAX_REQUEST_HEAD_BYTES { return .None }
+    }
+    let end = header_end.to_u64()
+    if end + 4 > MAX_REQUEST_HEAD_BYTES { return .None }
+    let head = std.text.from_utf8_slice(raw.view_of()[0..end]) ?? return .None
+    let lines = head.split("\r\n")
+    if lines.len() == 0 || lines.len() > MAX_REQUEST_HEADERS { return .None }
+    if !valid_request_line(lines[0]) { return .None }
+    let first = lines[0].split(" ")
+    let req = HttpRequest { method: first[0].clone() }
+    let headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        let pair = line.split_once(":") ?? return .None
+        if !http.is_valid_header(pair.before, pair.after) { return .None }
+        let hname = std.text.ascii_lower_str(pair.before)
+        let hvalue = pair.after.trim().clone()
+        if hname == "host" || hname == "content-length" || hname == "transfer-encoding" {
+            if headers.contains(hname) { return .None }
+            // The local Unix API doesn't route on Host. Moby sends an empty
+            // Host for its h2c upgrade; the public proxy requires a value.
+            if hname == "host" {
+                if hvalue != "" && !valid_host_header(hvalue) { return .None }
+            } else if hvalue == "" { return .None }
+        }
+        if hname == "x-docker-expose-session-grpc-method" && headers.contains(hname) {
+            headers.insert(hname.clone(), "${headers.get(hname) ?? ""},$hvalue")
+        } else {
+            headers.insert(hname, hvalue)
+        }
+    }
+    let target = first[1]
+    let pair = target.split_once("?") ?? std.text.Pair { before: target.clone(), after: "" }
+    req.raw_query = pair.after.clone()
+    req.query = parse_query(pair.after)
+    let raw_path = pair.before
+    // Docker clients may prefix the API version, e.g. /v1.45/containers/json.
+    let parts = raw_path.split("/")
+    if parts.len() > 1 && parts[0] == "" && parts[1].starts_with("v") {
+        let rest = parts.slice(2, parts.len())
+        req.path = "/${std.text.join(rest, "/")}"
+    } else {
+        req.path = raw_path.clone()
+    }
+    let body_start = end + 4
+    let te_text = std.text.ascii_lower_str(header_value(headers, "transfer-encoding"))
+    let clen_text = header_value(headers, "content-length")
+    if te_text != "" && clen_text != "" { return .None }
+    if te_text != "" && te_text != "chunked" { return .None }
+    let clen: u64 = if clen_text == "" {
+        0
+    } else {
+        http_length(clen_text) ?? return .None
+    }
+    if clen > max_body { return .None }
+    if header_value(headers, "expect").contains("100-continue") {
+        let _ = sock_write(fd, "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    req.headers = move headers
+    let deadline = std.perf.now_ns() + BODY_TIMEOUT_NS
+    if te_text != "" {
+        let pos: u64 = body_start
+        let wire_cap = MAX_REQUEST_HEAD_BYTES + max_body + 65536
+        let received = raw.len()
+        loop {
+            let line_end: u64 = 0
+            loop {
+                let found = find_crlf_from(raw.view_of(), pos)
+                if found >= 0 {
+                    line_end = found.to_u64()
+                    break
+                }
+                if raw.len() - pos > MAX_CHUNK_LINE_BYTES || !readable_until(fd, deadline) { return .None }
+                if pos > 0 { raw = raw.slice(pos, raw.len()); pos = 0 }
+                let n = runtime.Linux.read(fd, mut buf) ?? return .None
+                if n <= 0 { return .None }
+                received += n.to_u64()
+                if received > wire_cap { return .None }
+                raw.push_bytes(buf[0..n.to_u64()])
+            }
+            if line_end - pos > MAX_CHUNK_LINE_BYTES { return .None }
+            let line = std.text.from_utf8_slice(raw.view_of()[pos..line_end]) ?? return .None
+            let size_text = (line.split_once(";") ?? std.text.Pair { before: line.clone(), after: "" }).before
+            let size = parse_hex(size_text.trim()) ?? return .None
+            pos = line_end + 2
+            if size > max_body - req.body.len() { return .None }
+            // Consume directly into the decoded body. Keep only the current
+            // wire fragment and a possible partial CRLF between reads.
+            let left = size
+            loop {
+                let avail = raw.len() - pos
+                let take = if left < avail { left } else { avail }
+                if take > 0 {
+                    req.body.push_bytes(raw.view_of()[pos..pos + take])
+                    pos += take
+                    left -= take
+                }
+                if left == 0 && raw.len() - pos >= 2 { break }
+                if !readable_until(fd, deadline) { return .None }
+                if pos == raw.len() { raw.clear() } else { raw = raw.slice(pos, raw.len()) }
+                pos = 0
+                let n = runtime.Linux.read(fd, mut buf) ?? return .None
+                if n <= 0 { return .None }
+                received += n.to_u64()
+                if received > wire_cap { return .None }
+                raw.push_bytes(buf[0..n.to_u64()])
+            }
+            if raw[pos] != '\r' || raw[pos + 1] != '\n' { return .None }
+            pos += 2
+            if size == 0 { break }
+        }
+        return .Some(req)
+    }
+    let available = raw.len() - body_start
+    let take = if clen < available { clen } else { available }
+    if take > 0 { req.body = raw.slice(body_start, body_start + take) }
+    while req.body.len() < clen {
+        if !readable_until(fd, deadline) { return .None }
+        let n = runtime.Linux.read(fd, mut buf) ?? return .None
+        if n <= 0 { return .None }
+        let left = clen - req.body.len()
+        req.body.push_bytes(buf[0..if n.to_u64() < left { n.to_u64() } else { left }])
+    }
+    .Some(req)
+}
+
+fn reason(code: i32) -> str {
+    if code == 200 { "OK" }
+    else if code == 201 { "Created" }
+    else if code == 204 { "No Content" }
+    else if code == 304 { "Not Modified" }
+    else if code == 400 { "Bad Request" }
+    else if code == 404 { "Not Found" }
+    else if code == 409 { "Conflict" }
+    else if code == 500 { "Internal Server Error" }
+    else { "Error" }
+}
+
+fn send_json(fd: i32, code: i32, body: str) -> bool needs { runtime.Linux } {
+    let head = "HTTP/1.1 $code ${reason(code)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nApi-Version: $API_VERSION\r\nServer: husk\r\n\r\n"
+    sock_write(fd, head) && sock_write(fd, body)
+}
+
+fn send_error(fd: i32, code: i32, message: str) -> bool needs { runtime.Linux } {
+    send_json(fd, code, "{\"message\":${std.json.encode(message)}}")
+}
+
+fn send_no_content(fd: i32, code: i32) -> bool needs { runtime.Linux } {
+    let head = "HTTP/1.1 $code ${reason(code)}\r\nContent-Length: 0\r\nConnection: close\r\nApi-Version: $API_VERSION\r\nServer: husk\r\n\r\n"
+    sock_write(fd, head)
+}
+
+fn send_chunked_start(fd: i32, content_type: str) -> bool needs { runtime.Linux } {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: $content_type\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nApi-Version: $API_VERSION\r\nServer: husk\r\n\r\n"
+    sock_write(fd, head)
+}
+
+fn hex_of(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0 {
+        let d = (v % 16).to_u8()
+        digits.push(if d < 10 { 48u8 + d } else { 87u8 + d })
+        v = v / 16
+    }
+    let out = ""
+    for i in 0..digits.len() { out.push(std.text.from_utf8_slice([digits[digits.len() - 1 - i]]) ?? "") }
+    out
+}
+
+fn send_chunk(fd: i32, data: [u8]) -> bool needs { runtime.Linux } {
+    if data.len() == 0 { return true }
+    let prefix = "${hex_of(data.len())}\r\n"
+    sock_write(fd, prefix) && runtime.write_all_fd(fd, data) && sock_write(fd, "\r\n")
+}
+
+fn send_chunk_end(fd: i32) -> bool needs { runtime.Linux } {
+    sock_write(fd, "0\r\n\r\n")
+}
+
+// ---- JSON request helpers ----
+
+fn jget(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? .Null
+}
+
+fn jstr(obj: std.json.Value, key: str, fallback: str) -> str {
+    let v = jget(obj, key)
+    match v {
+        .Str { value } => value.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+fn jbool(obj: std.json.Value, key: str) -> bool {
+    let v = jget(obj, key)
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+fn ji64(obj: std.json.Value, key: str) -> i64 {
+    match jget(obj, key) {
+        .Number { value } => std.num.parse_i64(value.text) ?? 0,
+        _ => 0,
+    }
+}
+
+fn jstrs(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = jget(obj, key)
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Str { value } => out.push(value.clone()),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn jmap(obj: std.json.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    match jget(obj, key) {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                match values.get(i) {
+                    .Str { value } => out.insert(keys.get(i).clone(), value.clone()),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn parse_query_filters(raw: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    if raw == "" { return out }
+    let decoded = std.json.decode<std.json.Value>(raw) ?? return out
+    match decoded {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let values = collect_filter_values(jget(decoded, key))
+                if values.len() > 0 { out.insert(key, values) }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn filter_has_match(values: Vec<str>, check: |str| -> bool) -> bool {
+    for value in values { if check(value) { return true } }
+    false
+}
+
+fn filter_one(key: str, values: Vec<str>, config: ContainerConfig, name: str, dstate: str) -> bool {
+    if key == "name" {
+        return filter_has_match(values, |value| -> bool { name.contains(std.text.strip_prefix(value, "/") ?? value.clone()) })
+    }
+    if key == "id" {
+        return filter_has_match(values, |value| -> bool { name.contains(value) })
+    }
+    if key == "status" {
+        return filter_has_match(values, |value| -> bool { value == dstate })
+    }
+    if key == "label" {
+        return filter_has_match(values, |value| -> bool {
+            let pair = value.split_once("=") ?? std.text.Pair { before: value.clone(), after: "" }
+            let label_key = pair.before
+            if value.contains("=") {
+                (config.labels.get(label_key) ?? "") == pair.after
+            } else {
+                config.labels.contains(label_key)
+            }
+        })
+    }
+    if key == "ancestor" {
+        return filter_has_match(values, |value| -> bool { config.image == value || short_image_name(config.image.clone()) == value })
+    }
+    true
+}
+
+fn container_matches_filters(config: ContainerConfig, dstate: str, name: str, filters: Map<str, Vec<str>>) -> bool {
+    let ok = true
+    filters.for_each { key, values => {
+        if ok && !filter_one(key, values, config.clone(), name, dstate.clone()) { ok = false }
+    } }
+    ok
+}
+
+fn short_image_name(normalized: str) -> str {
+    if normalized.starts_with("docker.io/library/") {
+        return (std.text.strip_prefix(normalized, "docker.io/library/") ?? normalized.clone()).clone()
+    }
+    if normalized.starts_with("docker.io/") {
+        return (std.text.strip_prefix(normalized, "docker.io/") ?? normalized.clone()).clone()
+    }
+    normalized.clone()
+}
+
+fn image_id(name: str) -> str {
+    "sha256:${oci.digest(name)}"
+}
+
+fn image_lookup(store: str, query: str) -> Option<str> needs { std.sys.Fs } {
+    let names = bpack.images(store) ?? return .None
+    let normalized = bpack.image_name(query) ?? ""
+    for name in names {
+        if name == query || name == normalized || image_id(name) == query || short_image_name(name) == query {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+// ---- API handlers ----
+
+fn api_ping(fd: i32, method: str) -> bool needs { runtime.Linux } {
+    if method == "HEAD" {
+        return sock_write(fd, "HTTP/1.1 200 OK\r\nApi-Version: $API_VERSION\r\nDocker-Experimental: false\r\nOstype: linux\r\nBuilder-Version: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    sock_write(fd, "HTTP/1.1 200 OK\r\nApi-Version: $API_VERSION\r\nDocker-Experimental: false\r\nOstype: linux\r\nBuilder-Version: 2\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+}
+
+fn api_version(fd: i32) -> bool needs { runtime.Linux } {
+    let body = "{\"Platform\":{\"Name\":\"husk\"},\"Components\":[{\"Name\":\"Engine\",\"Version\":\"24.0.0\",\"Details\":{\"ApiVersion\":\"$API_VERSION\",\"Arch\":\"amd64\",\"BuildTime\":\"2026-01-01T00:00:00.000000000+00:00\",\"Experimental\":\"false\",\"GitCommit\":\"husk\",\"GoVersion\":\"blood\",\"KernelVersion\":\"linux\",\"MinAPIVersion\":\"1.24\",\"Os\":\"linux\"}}],\"Version\":\"24.0.0\",\"ApiVersion\":\"$API_VERSION\",\"MinAPIVersion\":\"1.24\",\"GitCommit\":\"husk\",\"GoVersion\":\"blood\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"KernelVersion\":\"linux\",\"BuildTime\":\"2026-01-01T00:00:00.000000000+00:00\"}"
+    send_json(fd, 200, body)
+}
+
+fn api_info(fd: i32, home: str, store: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock } {
+    let total: u64 = 0
+    let running: u64 = 0
+    let stopped: u64 = 0
+    for name in list_containers(home) ?? [] {
+        let dir = container_path(home, name)
+        let st = read_live_state(home, dir) ?? continue
+        total += 1
+        if st.status == "running" { running += 1 } else if st.status == "exited" || st.status == "failed" { stopped += 1 }
+    }
+    let image_count: u64 = (bpack.images(store) ?? []).len()
+    let body = "{\"ID\":\"husk\",\"Containers\":$total,\"ContainersRunning\":$running,\"ContainersPaused\":0,\"ContainersStopped\":$stopped,\"Images\":$image_count,\"Driver\":\"overlay2\",\"DriverStatus\":[],\"Plugins\":{\"Volume\":[],\"Network\":[],\"Authorization\":null,\"Log\":[]},\"MemoryLimit\":true,\"SwapLimit\":false,\"KernelMemory\":false,\"CpuCfsPeriod\":true,\"CpuCfsQuota\":true,\"CPUShares\":true,\"CPUSet\":true,\"PidsLimit\":true,\"IPv4Forwarding\":true,\"BridgeNfIptables\":true,\"BridgeNfIp6tables\":true,\"Debug\":false,\"NFd\":0,\"OomKillDisable\":false,\"NGoroutines\":1,\"SystemTime\":\"2026-01-01T00:00:00Z\",\"LoggingDriver\":\"json-file\",\"CgroupDriver\":\"cgroupfs\",\"CgroupVersion\":\"2\",\"NEventsListener\":0,\"KernelVersion\":\"linux\",\"OperatingSystem\":\"husk\",\"OSType\":\"linux\",\"Architecture\":\"x86_64\",\"IndexServerAddress\":\"\",\"NCPU\":1,\"MemTotal\":0,\"DockerRootDir\":${std.json.encode(store)},\"Name\":\"husk\",\"ServerVersion\":\"24.0.0\",\"Labels\":[],\"ExperimentalBuild\":false,\"ClusterStore\":\"\",\"ClusterAdvertise\":\"\",\"DefaultRuntime\":\"husk\",\"LiveRestoreEnabled\":false,\"Isolation\":\"\",\"InitBinary\":\"\",\"SecurityOptions\":[]}"
+    send_json(fd, 200, body)
+}
+
+fn api_images_list(fd: i32, store: str) -> bool needs { std.sys.Fs, runtime.Linux } {
+    let names = bpack.images(store) ?? return send_error(fd, 500, "cannot list images")
+    let parts: Vec<str> = []
+    for name in names {
+        let id = image_id(name)
+        let tag = short_image_name(name)
+        parts.push("{\"Containers\":-1,\"Created\":0,\"Id\":${std.json.encode(id)},\"Labels\":{},\"ParentId\":\"\",\"RepoDigests\":[],\"RepoTags\":[${std.json.encode(tag)}],\"SharedSize\":-1,\"Size\":0,\"VirtualSize\":0}")
+    }
+    send_json(fd, 200, "[${std.text.join(parts, ",")}]")
+}
+
+fn api_image_inspect(fd: i32, store: str, query: str) -> bool needs { std.sys.Fs, std.os.Libc, runtime.Linux } {
+    let name = image_lookup(store, query) ?? return send_error(fd, 404, "No such image: $query")
+    let id = image_id(name)
+    let tag = short_image_name(name)
+    let raw = try { bpack.inspect(store, name)? } catch {
+        oci.Invalid { why } => return send_error(fd, 500, why),
+        std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+    }
+    let info = std.json.decode<std.json.Value>(raw) ?? return send_error(fd, 500, "invalid image inspect output")
+    let config_json = "{}"
+    let arch = "amd64"
+    let os_name = "linux"
+    let layers_json = "[]"
+    let size_sum: u64 = 0
+    let first = match info.get("manifests") ?? .Null {
+        .List { items } => if items.len() > 0 { items.get(0).clone() } else { std.json.Value.Null },
+        _ => std.json.Value.Null,
+    }
+    match first.get("config") ?? .Null {
+        .Null => (),
+        cfg => {
+            config_json = std.json.encode(cfg)
+            arch = jstr(cfg, "architecture", "amd64")
+            os_name = jstr(cfg, "os", "linux")
+            let rootfs_obj = jget(cfg, "rootfs")
+            let diff_ids = rootfs_obj.get("diff_ids") ?? .Null
+            if diff_ids is .List { layers_json = std.json.encode(diff_ids) }
+        },
+    }
+    match first.get("manifest") ?? .Null {
+        manifest => {
+            match manifest.get("layers") ?? .Null {
+                .List { items } => {
+                    for i in 0..items.len() { size_sum += ji64(items.get(i), "size").to_u64() }
+                },
+                _ => (),
+            }
+        },
+    }
+    let body = "{\"Id\":${std.json.encode(id)},\"RepoTags\":[${std.json.encode(tag)}],\"RepoDigests\":[],\"Parent\":\"\",\"Comment\":\"\",\"Created\":\"1970-01-01T00:00:00Z\",\"DockerVersion\":\"\",\"Author\":\"\",\"Config\":$config_json,\"Architecture\":${std.json.encode(arch)},\"Os\":${std.json.encode(os_name)},\"Size\":$size_sum,\"VirtualSize\":$size_sum,\"GraphDriver\":{\"Data\":null,\"Name\":\"overlay2\"},\"RootFS\":{\"Type\":\"layers\",\"Layers\":$layers_json},\"Metadata\":{\"LastTagTime\":\"0001-01-01T00:00:00Z\"}}"
+    send_json(fd, 200, body)
+}
+
+fn parse_cpus(nano: i64) -> str {
+    if nano <= 0 { return "" }
+    let cents = (nano + 5000000) / 10000000
+    let whole = cents / 100
+    let frac = cents % 100
+    if frac == 0 { return "$whole" }
+    if frac < 10 { return "$whole.0$frac" }
+    "$whole.$frac"
+}
+
+fn parse_create_options(body: Vec<u8>) -> RunOptions fails { runtime.Invalid } {
+    let opts = RunOptions {}
+    let root = std.json.decode_bytes<std.json.Value>(body) ?? fail runtime.Invalid { why: "invalid container create JSON" }
+    let image = jstr(root, "Image", "")
+    if image == "" { fail runtime.Invalid { why: "Image is required" } }
+    opts.image = image
+    let cmd = jstrs(root, "Cmd")
+    if cmd.len() > 0 { opts.command = move cmd }
+    let env = jstrs(root, "Env")
+    if env.len() > 0 { opts.env = move env }
+    let wd = jstr(root, "WorkingDir", "")
+    if wd != "" { opts.workdir = move wd }
+    let hn = jstr(root, "Hostname", "")
+    if hn != "" { opts.hostname = move hn }
+    if jbool(root, "Tty") { opts.tty = true }
+    if jbool(root, "OpenStdin") { opts.stdin_open = true }
+    opts.labels = jmap(root, "Labels")
+    let healthcheck = jget(root, "Healthcheck")
+    let htest = jstrs(healthcheck, "Test")
+    if htest.len() > 0 && htest[0] != "NONE" {
+        if htest[0] == "CMD-SHELL" {
+            let script = if htest.len() > 1 { htest[1].clone() } else { "" }
+            opts.health_argv = ["/bin/sh", "-c", script]
+        } else if htest[0] == "CMD" {
+            opts.health_argv = htest.slice(1, htest.len())
+        } else {
+            opts.health_argv = htest.clone()
+        }
+        let interval = ji64(healthcheck, "Interval")
+        let timeout = ji64(healthcheck, "Timeout")
+        let start_period = ji64(healthcheck, "StartPeriod")
+        let retries = ji64(healthcheck, "Retries")
+        if interval > 0 { opts.health_interval = "${interval}ns" }
+        if timeout > 0 { opts.health_timeout = "${timeout}ns" }
+        if start_period > 0 { opts.health_start = "${start_period}ns" }
+        if retries > 0 { opts.health_retries = "$retries" }
+    }
+    let hc = jget(root, "HostConfig")
+    let mode = jstr(hc, "NetworkMode", "")
+    if mode == "host" { opts.network = "host" }
+    else if mode == "none" { opts.network = "none" }
+    else if mode == "bridge" { opts.network = "bridge" }
+    else if mode != "" && mode != "default" && !mode.contains(":") { opts.network = mode.clone() }
+    if opts.network == "" {
+        let endpoints = jget(jget(root, "NetworkingConfig"), "EndpointsConfig")
+        match endpoints {
+            .Object { keys, .. } => {
+                if keys.len() > 0 {
+                    let candidate = keys.get(0).clone()
+                    if candidate != "default" && !candidate.starts_with("container:") { opts.network = candidate }
+                }
+            },
+            _ => (),
+        }
+    }
+    let mem = ji64(hc, "Memory")
+    if mem > 0 { opts.memory = "$mem" }
+    let nano = ji64(hc, "NanoCpus")
+    if nano > 0 { opts.cpus = parse_cpus(nano) }
+    let pids = ji64(hc, "PidsLimit")
+    if pids > 0 { opts.pids_limit = "$pids" }
+    let memswap = ji64(hc, "MemorySwap")
+    if memswap == -1 { opts.memory_swap = "-1" }
+    else if memswap > 0 { opts.memory_swap = "$memswap" }
+    let shares = ji64(hc, "CpuShares")
+    if shares > 0 { opts.cpu_shares = "$shares" }
+    let cpuset_cpus = jstr(hc, "CpusetCpus", "")
+    if cpuset_cpus != "" { opts.cpuset_cpus = cpuset_cpus }
+    let cpuset_mems = jstr(hc, "CpusetMems", "")
+    if cpuset_mems != "" { opts.cpuset_mems = cpuset_mems }
+    let blkio = ji64(hc, "BlkioWeight")
+    if blkio > 0 { opts.blkio_weight = "$blkio" }
+    let logcfg = jget(hc, "LogConfig")
+    let logtype = jstr(logcfg, "Type", "")
+    if logtype != "" { opts.log_driver = logtype }
+    let logcfg_opts = jget(logcfg, "Config")
+    match logcfg_opts {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                opts.log_config.insert(key.clone(), jstr(logcfg_opts, key, ""))
+            }
+        },
+        _ => (),
+    }
+    let secopts = jstrs(hc, "SecurityOpt")
+    for item in secopts {
+        let pair = item.split_once("=") ?? continue
+        if std.text.ascii_lower_str(pair.before.trim()) == "seccomp" { opts.seccomp_profile = pair.after.trim().clone() }
+    }
+    if jbool(hc, "ReadonlyRootfs") { opts.read_only = true }
+    if jbool(hc, "AutoRemove") { opts.auto_remove = true }
+    let restart_policy = jget(hc, "RestartPolicy")
+    let restart_name = jstr(restart_policy, "Name", "")
+    if restart_name != "" && restart_name != "no" {
+        let restart_max = ji64(restart_policy, "MaximumRetryCount")
+        opts.restart = if restart_name == "on-failure" && restart_max > 0 {
+            "$restart_name:$restart_max"
+        } else {
+            restart_name
+        }
+    }
+    let tmpfs = jget(hc, "Tmpfs")
+    match tmpfs {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { opts.tmpfs.push(keys.get(i).clone()) }
+        },
+        _ => (),
+    }
+    let binds = jstrs(hc, "Binds")
+    for b in binds { opts.volume_specs.push(b.clone()) }
+    let mounts = jget(hc, "Mounts")
+    match mounts {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let typ = std.text.ascii_lower_str(jstr(item, "Type", ""))
+                let src = jstr(item, "Source", "")
+                let dst = jstr(item, "Target", "")
+                let ro = jbool(item, "ReadOnly")
+                if typ != "" && dst != "" {
+                    opts.mount_specs.push("type=$typ,source=$src,target=$dst${if ro { ",readonly" } else { "" }}")
+                }
+            }
+        },
+        _ => (),
+    }
+    let pb = jget(hc, "PortBindings")
+    match pb {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let pair = key.split_once("/") ?? std.text.Pair { before: key.clone(), after: "tcp" }
+                let container_port = pair.before.clone()
+                let proto = std.text.ascii_lower_str(pair.after)
+                match values.get(i) {
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            let hp = jstr(items.get(j), "HostPort", "")
+                            let hip = jstr(items.get(j), "HostIp", "")
+                            if hp != "" {
+                                if hip != "" && hip.contains(":") { opts.ports.push("[$hip]:$hp:${container_port}/$proto") }
+                                else if hip != "" { opts.ports.push("$hip:$hp:${container_port}/$proto") }
+                                else { opts.ports.push("$hp:${container_port}/$proto") }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    opts
+}
+
+fn api_container_create(fd: i32, home: str, store: str, query: Map<str, str>, body: Vec<u8>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux }
+{
+    let opts = parse_create_options(body) ?? return send_error(fd, 400, "invalid request")
+    opts.name = query.get("name") ?? ""
+    opts.authfile = std.sys.Env.var("REGISTRY_AUTH_FILE") ?? ""
+    // Docker's default network mode is bridge. Match that through the API when
+    // the host can provide it; without a rootless helper keep the CLI default
+    // (none) so simple local runs still work.
+    if opts.network == "" && (runtime.Linux.uid() == 0 || rootless_backend() != "") {
+        opts.network = "bridge"
+    }
+    let config = try {
+        create_container(home, store, opts)?
+    } catch {
+        oci.Invalid { why } => return send_error(fd, 400, why),
+        runtime.Invalid { why } => return send_error(fd, 400, why),
+        std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+        std.Malformed { .. } => return send_error(fd, 400, "invalid request"),
+    }
+    let body_json = "{\"Id\":${std.json.encode(config.name)},\"Warnings\":[]}"
+    send_json(fd, 201, body_json)
+}
+
+fn docker_mount_json(m: MountSpec) -> str {
+    let rw = if m.read_only { "false" } else { "true" }
+    let mode = if m.read_only { "ro" } else { "" }
+    if m.kind == "volume" {
+        return "{\"Type\":\"volume\",\"Name\":${std.json.encode(m.name)},\"Source\":${std.json.encode(m.source)},\"Destination\":${std.json.encode(m.target)},\"Driver\":\"local\",\"Mode\":${std.json.encode(mode)},\"RW\":$rw,\"Propagation\":\"\"}"
+    }
+    "{\"Type\":\"bind\",\"Source\":${std.json.encode(m.source)},\"Destination\":${std.json.encode(m.target)},\"Mode\":${std.json.encode(mode)},\"RW\":$rw,\"Propagation\":\"rprivate\"}"
+}
+
+fn docker_mounts_json(mounts: Vec<MountSpec>) -> str {
+    let parts: Vec<str> = []
+    for m in mounts { parts.push(docker_mount_json(m)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn state_for_docker(status: str) -> str {
+    if status == "running" || status == "starting" { "running" }
+    else if status == "restarting" { "restarting" }
+    else if status == "created" { "created" }
+    else { "exited" }
+}
+
+fn network_label(config: ContainerConfig) -> str {
+    if config.network_name != "" { config.network_name.clone() } else { config.network.clone() }
+}
+
+fn docker_networks_json(home: str, config: ContainerConfig) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for n in config.networks { names.push(n.clone()) }
+    for att in config.attachments {
+        if att.network != "" && !names.contains(att.network) { names.push(att.network.clone()) }
+    }
+    if config.network_name != "" && !names.contains(config.network_name) { names.push(config.network_name.clone()) }
+    if names.len() == 0 && config.network != "" { names.push(config.network.clone()) }
+    let parts: Vec<str> = []
+    for name in names {
+        let id = if find_network(home, name) is .Some(found) { found.id.clone() } else { network_id(name) }
+        let gateway = if name == "bridge" && config.network_name == "" {
+            "10.88.0.1"
+        } else if find_network(home, name) is .Some(found) {
+            found.gateway.clone()
+        } else { "" }
+        let (ip, ip6, prefix) = container_network_address(config, name)
+        let entry = "{\"IPAddress\":${std.json.encode(ip)},\"IPPrefixLen\":$prefix,\"IPv6Address\":${std.json.encode(ip6)},\"GlobalIPv6Address\":${std.json.encode(ip6)},\"IPv6PrefixLen\":64,\"Gateway\":${std.json.encode(gateway)},\"NetworkID\":${std.json.encode(id)},\"EndpointID\":\"\",\"MacAddress\":\"\"}"
+        parts.push("${std.json.encode(name)}:$entry")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+fn api_containers_list(fd: i32, home: str, query: Map<str, str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock } {
+    let show_all = query_bool(query, "all")
+    let filters = parse_query_filters(query.get("filters") ?? "")
+    let parts: Vec<str> = []
+    for name in list_containers(home) ?? [] {
+        let dir = container_path(home, name)
+        let config = read_config(dir) ?? continue
+        let state = read_live_state(home, dir) ?? continue
+        let dstate = state_for_docker(state.status)
+        if !show_all && dstate != "running" { continue }
+        if !container_matches_filters(config, dstate, name, filters) { continue }
+        let cmdtxt = std.text.join(config.argv, " ")
+        let status_text = if dstate == "running" && state.paused { "Up (Paused)" } else if dstate == "running" { "Up" } else if dstate == "restarting" { "Restarting (${state.exit_code})" } else if dstate == "exited" { "Exited (${state.exit_code})" } else { "Created" }
+        if health_enabled(config) {
+            let hstatus = read_health(dir).status
+            if hstatus == "unhealthy" { status_text = "Up (unhealthy)" }
+            else if hstatus == "healthy" { status_text = "Up (healthy)" }
+        }
+        let mode = network_label(config)
+        let mounts_json = docker_mounts_json(config.mounts)
+        let nets_json = docker_networks_json(home, config)
+        parts.push("{\"Id\":${std.json.encode(name)},\"Names\":[${std.json.encode("/$name")}],\"Image\":${std.json.encode(config.image)},\"ImageID\":${std.json.encode(image_id(config.image))},\"Command\":${std.json.encode(cmdtxt)},\"Created\":0,\"Ports\":[],\"Labels\":${labels_json(config.labels)},\"State\":${std.json.encode(dstate)},\"Status\":${std.json.encode(status_text)},\"HostConfig\":{\"NetworkMode\":${std.json.encode(mode)}},\"NetworkSettings\":{\"Networks\":$nets_json},\"Mounts\":$mounts_json}")
+    }
+    send_json(fd, 200, "[${std.text.join(parts, ",")}]")
+}
+
+fn parse_size_or_zero(raw: str) -> u64 {
+    if raw == "" { return 0 }
+    try { parse_size(raw)? } catch { runtime.Invalid { .. } => 0 }
+}
+
+fn parse_u64_or_zero(raw: str) -> u64 {
+    if raw == "" { return 0 }
+    std.text.parse_u64(raw.trim()) ?? 0
+}
+
+fn security_opt_json(profile: str) -> str {
+    if profile == "" { return "[]" }
+    if profile == "unconfined" { return "[\"seccomp=unconfined\"]" }
+    "[\"seccomp=custom\"]"
+}
+
+fn api_container_inspect(fd: i32, home: str, name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock } {
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read config")
+    let state = read_live_state(home, dir) ?? return send_error(fd, 500, "cannot read state")
+    let running = state.status == "running" || state.status == "starting" || state.status == "restarting"
+    let dstate = state_for_docker(state.status)
+    let path0 = if config.argv.len() > 0 { config.argv[0].clone() } else { "" }
+    let args = if config.argv.len() > 1 { config.argv.slice(1, config.argv.len()) } else { Vec.new<str>() }
+    let args_json = std.json.encode(args)
+    let env_json = std.json.encode(config.env)
+    let mounts_json = docker_mounts_json(config.mounts)
+    let nets_json = docker_networks_json(home, config)
+    let mode = network_label(config)
+    let health_json = if health_enabled(config) { ",\"Health\":${docker_health_json(dir)}" } else { "" }
+    let body = "{\"Id\":${std.json.encode(name)},\"Created\":\"1970-01-01T00:00:00Z\",\"Path\":${std.json.encode(path0)},\"Args\":$args_json,\"State\":{\"Status\":${std.json.encode(dstate)},\"Running\":$running,\"Paused\":${state.paused},\"Restarting\":${state.status == "restarting"},\"OOMKilled\":false,\"Dead\":false,\"Pid\":${state.pid},\"ExitCode\":${state.exit_code},\"Error\":${std.json.encode(state.error)},\"StartedAt\":\"1970-01-01T00:00:00Z\",\"FinishedAt\":\"1970-01-01T00:00:00Z\"$health_json},\"Image\":${std.json.encode(image_id(config.image))},\"ResolvConfPath\":\"\",\"HostnamePath\":\"\",\"HostsPath\":\"\",\"LogPath\":\"\",\"Name\":${std.json.encode("/$name")},\"RestartCount\":${state.restart_count},\"Driver\":\"overlay2\",\"Platform\":\"linux\",\"MountLabel\":\"\",\"ProcessLabel\":\"\",\"AppArmorProfile\":\"\",\"ExecIDs\":null,\"HostConfig\":{\"NetworkMode\":${std.json.encode(mode)},\"ReadonlyRootfs\":${config.read_only},\"AutoRemove\":${config.auto_remove},\"Memory\":${parse_size_or_zero(config.memory)},\"MemorySwap\":${parse_size_or_zero(config.memory_swap)},\"CpuShares\":${parse_u64_or_zero(config.cpu_shares)},\"PidsLimit\":${parse_u64_or_zero(config.pids_limit)},\"CpusetCpus\":${std.json.encode(config.cpuset_cpus)},\"CpusetMems\":${std.json.encode(config.cpuset_mems)},\"BlkioWeight\":${parse_u64_or_zero(config.blkio_weight)},\"LogConfig\":{\"Type\":${std.json.encode(config.log_driver)},\"Config\":${labels_json(config.log_options)}},\"SecurityOpt\":${security_opt_json(config.seccomp_profile)}},\"GraphDriver\":{\"Data\":null,\"Name\":\"overlay2\"},\"Mounts\":$mounts_json,\"Config\":{\"Hostname\":${std.json.encode(config.hostname)},\"Domainname\":\"\",\"User\":\"\",\"AttachStdin\":${config.stdin_open},\"AttachStdout\":true,\"AttachStderr\":true,\"Tty\":${config.tty},\"OpenStdin\":${config.stdin_open},\"StdinOnce\":false,\"Env\":$env_json,\"Cmd\":$args_json,\"Image\":${std.json.encode(config.image)},\"Volumes\":null,\"WorkingDir\":${std.json.encode(config.cwd)},\"Entrypoint\":null,\"OnBuild\":null,\"Labels\":${labels_json(config.labels)}},\"NetworkSettings\":{\"Bridge\":\"\",\"SandboxID\":\"\",\"HairpinMode\":false,\"LinkLocalIPv6Address\":\"\",\"LinkLocalIPv6PrefixLen\":0,\"Ports\":{},\"SandboxKey\":\"\",\"SecondaryIPAddresses\":null,\"SecondaryIPv6Addresses\":null,\"EndpointID\":\"\",\"Gateway\":\"\",\"GlobalIPv6Address\":${std.json.encode(config.ip6)},\"GlobalIPv6PrefixLen\":64,\"IPAddress\":${std.json.encode(config.ip)},\"IPPrefixLen\":16,\"IPv6Gateway\":\"\",\"MacAddress\":\"\",\"Networks\":$nets_json}}"
+    send_json(fd, 200, body)
+}
+
+fn api_container_start(fd: i32, home: str, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let dir = container_path(home, name)
+    let state = read_live_state(home, dir) ?? return send_error(fd, 404, "No such container: $name")
+    if state.status == "running" || state.status == "starting" || state.status == "restarting" { return send_no_content(fd, 304) }
+    let _ = start_container(home, name, true) ?? return send_error(fd, 500, "cannot start container")
+    send_no_content(fd, 204)
+}
+
+fn api_container_stop(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let timeout: u64 = std.text.parse_u64(query.get("t") ?? "10") ?? 10
+    stop_container(home, name, timeout) ?? return send_error(fd, 404, "No such container: $name")
+    send_no_content(fd, 204)
+}
+
+fn api_container_kill(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let sig = signal_number(query.get("signal") ?? "KILL", 9)
+    kill_container(home, name, sig) ?? return send_error(fd, 404, "No such container: $name")
+    send_no_content(fd, 204)
+}
+
+fn api_container_rm(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let force = query_bool(query, "force")
+    remove_container(home, name, force) ?? return send_error(fd, 409, "cannot remove container: $name")
+    send_no_content(fd, 204)
+}
+
+fn send_chunk_json(fd: i32, text: str) -> bool needs { runtime.Linux } {
+    send_chunk(fd, "$text\n")
+}
+
+fn mux_frame(data: [u8]) -> Vec<u8> {
+    // Docker stream multiplex header: type=stdout(1), 3 zero bytes, big-endian length.
+    let n = data.len()
+    let header: [u8; 8] = [1, 0, 0, 0, ((n >> 24) & 255).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()]
+    let framed: Vec<u8> = []
+    framed.push_bytes(header)
+    framed.push_bytes(data)
+    framed
+}
+
+fn frame_log(fd: i32, data: [u8]) -> bool needs { runtime.Linux } {
+    if data.len() == 0 { return true }
+    let framed = mux_frame(data)
+    send_chunk(fd, framed.view_of())
+}
+
+fn api_container_logs(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.SleepSys, runtime.Linux, std.sys.Clock }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let follow = query_bool(query, "follow")
+    if !send_chunked_start(fd, "application/vnd.docker.raw-stream") { return false }
+    let log = container_log(dir)
+    let cursor = TailCursor {}
+    loop {
+        if !(drain_log(log, mut cursor, .Http(fd)) ?? false) { return false }
+        if !follow { break }
+        let st = read_live_state(home, dir) ?? ContainerState { status: "exited" }
+        if st.status == "exited" || st.status == "failed" {
+            if !(drain_log(log, mut cursor, .Http(fd)) ?? false) { return false }
+            break
+        }
+        let (closed, _) = runtime.poll2(fd, 0, -1, 0, 50)
+        if closed { return false }
+    }
+    send_chunk_end(fd)
+}
+
+fn api_container_wait(fd: i32, home: str, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.SleepSys, runtime.Linux, std.sys.Clock }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read container config")
+    let hold = if config.auto_remove { create_hold(dir, "wait") } else { "" }
+    defer { remove_hold(hold) }
+    // Docker clients block until the response headers arrive before calling
+    // start, so send the chunked header immediately and stream the body later.
+    if !send_chunked_start(fd, "application/json") { return false }
+    loop {
+        let st = read_live_state(home, dir) ?? return false
+        if st.status == "exited" || st.status == "failed" {
+            let body = "{\"StatusCode\":${st.exit_code}}"
+            if config.auto_remove {
+                let waited: u64 = 0
+                loop {
+                    if !has_hold_prefix(dir, "hold.attach.") { break }
+                    if waited >= 5_000_000 { break }
+                    sleep_ms(5)
+                    waited += 5000
+                }
+                if remove_tree_quiet(dir) {
+                    sync_member_hosts(home, config)
+                    emit_event(home, Event { kind: "container", action: "destroy", id: name.clone(), attributes: container_attrs(name, config.image), labels: config.labels.clone() })
+                }
+            }
+            let _ = send_chunk(fd, body)
+            let _ = send_chunk_end(fd)
+            return true
+        }
+        sleep_ms(20)
+    }
+}
+
+fn send_raw_frame(fd: i32, data: [u8]) -> bool needs { runtime.Linux } {
+    if data.len() == 0 { return true }
+    let framed = mux_frame(data)
+    runtime.write_all_fd(fd, framed.view_of())
+}
+
+fn create_hold(dir: str, kind: str) -> str needs { std.sys.Fs, runtime.Linux } {
+    let path = "$dir/hold.$kind.${runtime.Linux.pid()}"
+    let _ = try { std.sys.Fs.write(path, [])?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    path
+}
+
+fn remove_hold(path: str) needs { std.sys.Fs } {
+    if path == "" { return }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn api_container_attach(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.SleepSys, runtime.Linux, std.sys.Clock }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read container config")
+    if config.tty { return api_container_attach_tty(fd, home, dir, config, query) }
+    let hold = if config.auto_remove { create_hold(dir, "attach") } else { "" }
+    defer { remove_hold(hold) }
+    let want_input = query_bool(query, "stdin") || config.stdin_open
+    let fifo = container_stdin_fifo(dir)
+    if want_input {
+        let _ = try { std.sys.Fs.remove(fifo)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = runtime.make_fifo(fifo)
+    }
+    if !sock_upgrade(fd) { return false }
+    let input_fd: i32 = if want_input {
+        try { let f = std.os.open(fifo, 0x802, 0)?; std.os.into_raw(move f) } catch { std.os.Errno { .. } => -1 }
+    } else { -1 }
+    defer {
+        if input_fd >= 0 { let _ = runtime.Linux.close(input_fd) }
+        if want_input { let _ = try { std.sys.Fs.remove(fifo)?; true } catch { std.sys.IoError { .. } => false } }
+    }
+    let log = container_log(dir)
+    let cursor = TailCursor {}
+    let reading = want_input
+    let client_open = true
+    let pending_close = false
+    loop {
+        if reading && client_open && input_fd >= 0 {
+            let (c_ready, _) = runtime.poll2(fd, 1, -1, 0, 20)
+            if c_ready {
+                let buf: [u8; 4096] = [0; 4096]
+                let n = try { runtime.Linux.read(fd, mut buf)? } catch { std.os.Errno { .. } => -1 }
+                if n > 0 {
+                    let _ = runtime.write_all_fd(input_fd, buf[0..n.to_u64()])
+                } else {
+                    client_open = false
+                    pending_close = true
+                }
+            }
+        } else {
+            sleep_ms(20)
+        }
+        if !(drain_log(log, mut cursor, .Attach(fd)) ?? false) { return false }
+        let st = read_live_state(home, dir) ?? return false
+        if pending_close && input_fd >= 0 && st.status != "created" && st.status != "starting" {
+            let _ = runtime.Linux.close(input_fd)
+            input_fd = -1
+            pending_close = false
+        }
+        if st.status == "exited" || st.status == "failed" {
+            return drain_log(log, mut cursor, .Attach(fd)) ?? false
+        }
+    }
+}
+
+fn api_container_attach_tty(fd: i32, home: str, dir: str, config: ContainerConfig, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.SleepSys, runtime.Linux, std.sys.Clock }
+{
+    let (master, slave, slave_path) = runtime.open_pty() ?? return send_error(fd, 500, "cannot allocate pty")
+    let console_file = container_console_file(dir)
+    std.sys.Fs.write(console_file, slave_path.into_bytes().into_vec()) ?? {
+        let _ = runtime.Linux.close(master)
+        let _ = runtime.Linux.close(slave)
+        return send_error(fd, 500, "cannot save console state")
+    }
+    if !sock_upgrade(fd) {
+        let _ = runtime.Linux.close(master)
+        let _ = runtime.Linux.close(slave)
+        let _ = try { std.sys.Fs.remove(console_file)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    let log = container_log(dir)
+    let log_fd = try {
+        let lf = runtime.open_output_append(log)?
+        std.os.into_raw(move lf)
+    } catch {
+        std.os.Errno { .. } => -1,
+    }
+    let hold_slave = slave
+    let reading = query_bool(query, "stdin") || config.stdin_open
+    let client_open = true
+    defer {
+        if log_fd >= 0 { let _ = runtime.Linux.close(log_fd) }
+        if hold_slave >= 0 { let _ = runtime.Linux.close(hold_slave) }
+        let _ = runtime.Linux.close(master)
+        let _ = try { std.sys.Fs.remove(console_file)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    loop {
+        let st = read_live_state(home, dir) ?? ContainerState { status: "exited" }
+        if hold_slave >= 0 && st.status != "created" {
+            let _ = runtime.Linux.close(hold_slave)
+            hold_slave = -1
+        }
+        let exited = st.status == "exited" || st.status == "failed"
+        let watch_client = if client_open && reading { fd } else { -1 }
+        let (m_ready, c_ready) = runtime.poll2(master, 1, watch_client, 1, 50)
+        if c_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { runtime.Linux.read(fd, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                let _ = runtime.write_all_fd(master, buf[0..n.to_u64()])
+            } else {
+                client_open = false
+            }
+        }
+        if m_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { runtime.Linux.read(master, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                let chunk = buf[0..n.to_u64()]
+                if !runtime.write_all_fd(fd, chunk) { client_open = false }
+                if log_fd >= 0 { let _ = runtime.write_all_fd(log_fd, chunk) }
+            } else if n == 0 { break } else {
+                if exited || hold_slave < 0 { break }
+            }
+        }
+        if exited && hold_slave < 0 {
+            let (m2, _) = runtime.poll2(master, 1, -1, 0, 0)
+            if m2 {
+                let buf: [u8; 4096] = [0; 4096]
+                let n = try { runtime.Linux.read(master, mut buf)? } catch { std.os.Errno { .. } => -1 }
+                if n > 0 {
+                    let chunk = buf[0..n.to_u64()]
+                    let _ = runtime.write_all_fd(fd, chunk)
+                    if log_fd >= 0 { let _ = runtime.write_all_fd(log_fd, chunk) }
+                } else { break }
+            } else { break }
+        }
+    }
+    true
+}
+
+fn resize_pty_endpoint(fd: i32, file: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    if !(std.sys.Fs.exists(file) ?? false) { return send_no_content(fd, 200) }
+    let slave_path = (std.sys.Fs.read_text(file) ?? "").trim()
+    if slave_path == "" { return send_no_content(fd, 200) }
+    let rows = (std.text.parse_u64(query.get("h") ?? "0") ?? 0).to_u16()
+    let cols = (std.text.parse_u64(query.get("w") ?? "0") ?? 0).to_u16()
+    let _ = runtime.resize_pty_slave(slave_path, rows, cols)
+    send_no_content(fd, 200)
+}
+
+fn api_container_resize(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    resize_pty_endpoint(fd, container_console_file(dir), query)
+}
+
+fn save_exec_quiet(home: str, record: ExecRecord) -> bool needs { std.sys.Fs } {
+    try {
+        save_exec(home, record)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn api_container_exec_create(fd: i32, home: str, name: str, body: Vec<u8>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let state = read_live_state(home, dir) ?? return send_error(fd, 404, "No such container: $name")
+    let _ = running_process(state, name) ?? return send_error(fd, 409, "Container $name is not running")
+    let root = std.json.decode_bytes<std.json.Value>(body) ?? .Null
+    let cmd = jstrs(root, "Cmd")
+    if cmd.len() == 0 { return send_error(fd, 400, "Cmd is required") }
+    let env = jstrs(root, "Env")
+    let cwd = jstr(root, "WorkingDir", "")
+    let tty = jbool(root, "Tty")
+    let stdin = jbool(root, "AttachStdin") || jbool(root, "OpenStdin")
+    let id = generate_exec_id(home) ?? return send_error(fd, 500, "cannot allocate exec id")
+    let record = ExecRecord {
+        id: id.clone(),
+        container: name.clone(),
+        argv: cmd,
+        env,
+        cwd,
+        tty,
+        stdin,
+        running: false,
+        exit_code: -1,
+    }
+    save_exec(home, record) ?? return send_error(fd, 500, "cannot save exec state")
+    send_json(fd, 201, "{\"Id\":${std.json.encode(id)}}")
+}
+
+fn api_exec_inspect(fd: i32, home: str, id: str) -> bool
+    needs { std.sys.Fs, runtime.Linux }
+{
+    validate_container_name(id) ?? return send_error(fd, 404, "No such exec instance: $id")
+    let record = read_exec(home, id) ?? return send_error(fd, 404, "No such exec instance: $id")
+    let entrypoint = if record.argv.len() > 0 { record.argv[0].clone() } else { "" }
+    let args = if record.argv.len() > 1 { record.argv.slice(1, record.argv.len()) } else { Vec.new<str>() }
+    let args_json = std.json.encode(args)
+    let body = "{\"ID\":${std.json.encode(record.id)},\"Running\":${record.running},\"ExitCode\":${record.exit_code},\"ProcessConfig\":{\"privileged\":false,\"user\":\"\",\"tty\":${record.tty},\"entrypoint\":${std.json.encode(entrypoint)},\"arguments\":$args_json},\"OpenStdin\":${record.stdin},\"OpenStderr\":true,\"OpenStdout\":true,\"CanRemove\":false,\"ContainerID\":${std.json.encode(record.container)},\"DetachKeys\":\"\",\"Pid\":0}"
+    send_json(fd, 200, body)
+}
+
+fn sock_upgrade(fd: i32) -> bool needs { runtime.Linux } {
+    sock_write(fd, "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+}
+
+fn save_exec_result(home: str, id: str, code: i32) needs { std.sys.Fs } {
+    let current = read_exec(home, id) ?? return
+    current.running = false
+    current.exit_code = code.to_i64()
+    let _ = save_exec_quiet(home, current)
+}
+
+fn api_exec_resize(fd: i32, home: str, id: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    resize_pty_endpoint(fd, exec_slave_file(home, id), query)
+}
+
+fn api_exec_start_tty(fd: i32, home: str, id: str, mut record: ExecRecord, target: runtime.ProcessId, dir: str, cwd: str, env: Vec<str>, user: runtime.UserIds, cgroup: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    let (master, slave, slave_path) = runtime.open_pty() ?? return send_error(fd, 500, "cannot allocate pty")
+    let slave_file = exec_slave_file(home, id)
+    std.sys.Fs.write(slave_file, slave_path.into_bytes().into_vec()) ?? {
+        let _ = runtime.Linux.close(master)
+        let _ = runtime.Linux.close(slave)
+        return send_error(fd, 500, "cannot save exec console")
+    }
+    record.running = true
+    record.exit_code = -1
+    save_exec(home, record) ?? {
+        let _ = runtime.Linux.close(master)
+        let _ = runtime.Linux.close(slave)
+        return send_error(fd, 500, "cannot update exec state")
+    }
+    if !sock_upgrade(fd) {
+        let _ = runtime.Linux.close(master)
+        let _ = runtime.Linux.close(slave)
+        let _ = try { std.sys.Fs.remove(slave_file)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    let pid = runtime.exec_in_io(target, container_ready_file(dir), cwd, record.argv, env, user, cgroup, -1, -1, slave) ?? 0
+    let _ = runtime.Linux.close(slave)
+    if pid <= 0 {
+        let _ = runtime.Linux.close(master)
+        let _ = try { std.sys.Fs.remove(slave_file)?; true } catch { std.sys.IoError { .. } => false }
+        save_exec_result(home, id, 126)
+        return false
+    }
+    let reading = record.stdin
+    let client_open = true
+    let exit_code: i32 = -1
+    defer {
+        let _ = runtime.Linux.close(master)
+        let _ = try { std.sys.Fs.remove(slave_file)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    loop {
+        let watch_client = if client_open && reading { fd } else { -1 }
+        let (m_ready, c_ready) = runtime.poll2(master, 1, watch_client, 1, 50)
+        if c_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { runtime.Linux.read(fd, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                let _ = runtime.write_all_fd(master, buf[0..n.to_u64()])
+            } else {
+                client_open = false
+            }
+        }
+        if m_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { runtime.Linux.read(master, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                let _ = runtime.write_all_fd(fd, buf[0..n.to_u64()])
+            } else if n == 0 { break } else {
+                if exit_code >= 0 { break }
+            }
+        }
+        if exit_code < 0 {
+            if runtime.try_wait_process(pid) is .Some(code) { exit_code = code }
+        }
+        if exit_code >= 0 {
+            let (m2, _) = runtime.poll2(master, 1, -1, 0, 0)
+            if m2 {
+                let buf: [u8; 4096] = [0; 4096]
+                let n = try { runtime.Linux.read(master, mut buf)? } catch { std.os.Errno { .. } => -1 }
+                if n > 0 { let _ = runtime.write_all_fd(fd, buf[0..n.to_u64()]) } else { break }
+            } else { break }
+        }
+    }
+    if exit_code < 0 { exit_code = runtime.wait_process(pid) ?? 126 }
+    save_exec_result(home, id, exit_code)
+    true
+}
+
+fn api_exec_start_stdio(fd: i32, home: str, id: str, mut record: ExecRecord, target: runtime.ProcessId, dir: str, cwd: str, env: Vec<str>, user: runtime.UserIds, cgroup: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    let out = std.sys.PipePair { read: -1, write: -1 }
+    let _ = runtime.Linux.pair(1, 0x80001, 0, mut out) ?? return send_error(fd, 500, "cannot create exec stream")
+    let input = std.sys.PipePair { read: -1, write: -1 }
+    let has_stdin = record.stdin
+    if has_stdin {
+        let _ = runtime.Linux.pair(1, 0x80001, 0, mut input) ?? {
+            let _ = runtime.Linux.close(out.read)
+            let _ = runtime.Linux.close(out.write)
+            return send_error(fd, 500, "cannot create exec input stream")
+        }
+    }
+    record.running = true
+    record.exit_code = -1
+    save_exec(home, record) ?? {
+        let _ = runtime.Linux.close(out.read)
+        let _ = runtime.Linux.close(out.write)
+        if has_stdin {
+            let _ = runtime.Linux.close(input.read)
+            let _ = runtime.Linux.close(input.write)
+        }
+        return send_error(fd, 500, "cannot update exec state")
+    }
+    let wrote = sock_upgrade(fd)
+    let pid = if wrote {
+        runtime.exec_in_io(target, container_ready_file(dir), cwd, record.argv, env, user, cgroup, input.read, out.write, -1) ?? 0
+    } else {
+        0
+    }
+    let _ = runtime.Linux.close(out.write)
+    if has_stdin { let _ = runtime.Linux.close(input.read) }
+    if pid <= 0 {
+        let _ = runtime.Linux.close(out.read)
+        if has_stdin { let _ = runtime.Linux.close(input.write) }
+        save_exec_result(home, id, 126)
+        return false
+    }
+    let client_open = has_stdin
+    let input_open = has_stdin
+    let connected = true
+    loop {
+        let watch_client = if client_open && input_open { fd } else { -1 }
+        let (o_ready, c_ready) = runtime.poll2(out.read, 1, watch_client, 1, 50)
+        if c_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { runtime.Linux.read(fd, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                let _ = runtime.write_all_fd(input.write, buf[0..n.to_u64()])
+            } else {
+                client_open = false
+                input_open = false
+                let _ = runtime.Linux.close(input.write)
+            }
+        }
+        if o_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { runtime.Linux.read(out.read, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                if connected {
+                    if !send_raw_frame(fd, buf[0..n.to_u64()]) { connected = false }
+                }
+            } else { break }
+        }
+        if !client_open && input_open {
+            let _ = runtime.Linux.close(input.write)
+            input_open = false
+        }
+    }
+    let _ = runtime.Linux.close(out.read)
+    if input_open { let _ = runtime.Linux.close(input.write) }
+    let code = runtime.wait_process(pid) ?? 126
+    save_exec_result(home, id, code)
+    true
+}
+
+fn api_exec_start_detached(fd: i32, home: str, id: str, mut record: ExecRecord, tty: bool, target: runtime.ProcessId, dir: str, cwd: str, env: Vec<str>, user: runtime.UserIds, cgroup: str, log: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    record.running = true
+    record.exit_code = -1
+    save_exec(home, record) ?? return send_error(fd, 500, "cannot update exec state")
+    let monitor = runtime.Linux.fork() ?? return send_error(fd, 500, "cannot fork exec monitor")
+    if monitor == 0 {
+        let cmd = record.argv
+        let code: i32 = if tty {
+            let pty = runtime.open_pty() ?? { save_exec_result(home, id, 126); runtime.exit_process(0); return true }
+            let pid = runtime.exec_in_io(target, container_ready_file(dir), cwd, cmd, env, user, cgroup, -1, -1, pty.1) ?? 0
+            let _ = runtime.Linux.close(pty.1)
+            if pid <= 0 {
+                let _ = runtime.Linux.close(pty.0)
+                save_exec_result(home, id, 126)
+                runtime.exit_process(0)
+                return true
+            }
+            runtime.proxy_tty(pty.0, -1, -1, pid, log, false)
+        } else {
+            let out_fd = try {
+                let f = std.os.open(log, 0x441 | std.os.o_nofollow(), 420)?
+                std.os.into_raw(move f)
+            } catch {
+                std.os.Errno { .. } => -1,
+            }
+            let pid = runtime.exec_in_io(target, container_ready_file(dir), cwd, cmd, env, user, cgroup, -1, out_fd, -1) ?? 0
+            if out_fd >= 0 { let _ = runtime.Linux.close(out_fd) }
+            if pid <= 0 { 126 } else { runtime.wait_process(pid) ?? 126 }
+        }
+        save_exec_result(home, id, code)
+        runtime.exit_process(0)
+        return true
+    }
+    send_no_content(fd, 200)
+}
+
+fn api_exec_start(fd: i32, home: str, id: str, body: Vec<u8>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    validate_container_name(id) ?? return send_error(fd, 404, "No such exec instance: $id")
+    let record = read_exec(home, id) ?? return send_error(fd, 404, "No such exec instance: $id")
+    if record.running { return send_error(fd, 409, "exec instance is already running: $id") }
+    let root = std.json.decode_bytes<std.json.Value>(body) ?? .Null
+    let detach = jbool(root, "Detach")
+    let tty = jbool(root, "Tty") || record.tty
+    let dir = container_dir_optional(home, record.container) ?? return send_error(fd, 404, "No such container: ${record.container}")
+    let config = read_config(dir) ?? return send_error(fd, 404, "No such container: ${record.container}")
+    let state = read_live_state(home, dir) ?? return send_error(fd, 409, "container state is unavailable")
+    let target = running_process(state, record.container) ?? return send_error(fd, 409, "container is not running: ${record.container}")
+    let cwd = if record.cwd != "" { record.cwd.clone() } else { config.cwd.clone() }
+    let base_env = runtime.ensure_path(config.env)
+    let env = runtime.merge_env(base_env, record.env)
+    let user = runtime.UserIds { uid: config.uid, gid: config.gid }
+    let cgroup = if has_config_limits(config) { cgroup_path(record.container) } else { "" }
+    if detach {
+        return api_exec_start_detached(fd, home, id, mut record, tty, target, dir, cwd, env, user, cgroup, "$dir/exec-$id.log")
+    }
+    if tty { return api_exec_start_tty(fd, home, id, mut record, target, dir, cwd, env, user, cgroup) }
+    api_exec_start_stdio(fd, home, id, mut record, target, dir, cwd, env, user, cgroup)
+}
+
+fn route_exec(fd: i32, home: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let rest = std.text.strip_prefix(req.path, "/exec/") ?? ""
+    let slash = rest.split_once("/") ?? std.text.Pair { before: rest.clone(), after: "" }
+    let id = percent_decode(slash.before)
+    let action = slash.after
+    if action == "start" && req.method == "POST" { return api_exec_start(fd, home, id, req.body) }
+    if action == "json" && req.method == "GET" { return api_exec_inspect(fd, home, id) }
+    if action == "resize" { return api_exec_resize(fd, home, id, req.query) }
+    send_error(fd, 404, "page not found")
+}
+
+// ---- routing ----
+
+fn parse_buildargs(raw: str) -> Vec<str> needs { std.sys.Env } fails { runtime.Invalid } {
+    let out: Vec<str> = []
+    if raw == "" { return out }
+    let root = std.json.decode<std.json.Value>(raw) ?? fail runtime.Invalid { why: "invalid buildargs JSON" }
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                match values.get(i) {
+                    .Str { value } => out.push("$key=${value}"),
+                    .Null => {
+                        if std.sys.Env.var(key) is .Some(value) { out.push("$key=$value") }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => fail runtime.Invalid { why: "buildargs must be a JSON object" },
+    }
+    out
+}
+
+fn stream_error_line(message: str) -> str {
+    let quoted = std.json.encode(message)
+    "{\"error\":$quoted,\"errorDetail\":{\"message\":$quoted}}"
+}
+
+fn send_stream_error(fd: i32, message: str) -> bool needs { runtime.Linux } {
+    let _ = send_chunk_json(fd, stream_error_line(message))
+    send_chunk_end(fd)
+}
+
+fn api_build(fd: i32, home: str, store: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux }
+{
+    if !send_chunked_start(fd, "application/json") { return false }
+    let tag = req.query.get("t") ?? ""
+    let dockerfile = req.query.get("dockerfile") ?? ""
+    let target = req.query.get("target") ?? ""
+    let platform = req.query.get("platform") ?? ""
+    let nocache = query_bool(req.query, "nocache")
+    let pull = query_bool(req.query, "pull")
+    if dockerfile.contains("..") || dockerfile.starts_with("/") {
+        return send_stream_error(fd, "invalid dockerfile path: $dockerfile")
+    }
+    let arch = if platform == "" || platform == "linux/amd64" {
+        "amd64"
+    } else if platform == "linux/arm64" {
+        "arm64"
+    } else {
+        return send_stream_error(fd, "unsupported build platform: $platform")
+    }
+    let builds = "$home/builds"
+    std.sys.Fs.make_dir_all(builds) ?? return send_stream_error(fd, "cannot create build workspace")
+    let context = std.os.temp_dir(builds, "build") ?? return send_stream_error(fd, "cannot create build context")
+    defer { let _ = remove_tree_quiet(context) }
+    let receipt = try {
+        extract_build_context(context, req.body)?
+        if dockerfile != "" { check_parent_chain(context, member_rel(dockerfile)?, false)? }
+        let job = bpack.Build {
+            store: store.clone(),
+            authfile: std.sys.Env.var("REGISTRY_AUTH_FILE") ?? "",
+            context: context.clone(),
+            file: if dockerfile == "" { "" } else { "$context/$dockerfile" },
+            tag: tag.clone(),
+            arch: arch.clone(),
+            target: target.clone(),
+            args: parse_buildargs(req.query.get("buildargs") ?? "")?,
+            nocache,
+            pull,
+        }
+        bpack.build(move job)?
+    } catch {
+        runtime.Invalid { why } => { let _ = send_stream_error(fd, why); return false },
+        oci.Invalid { why } => { let _ = send_stream_error(fd, why); return false },
+        std.sys.IoError { kind, path } => {
+            let reason = "$path: $kind"
+            let _ = send_stream_error(fd, reason)
+            return false
+        },
+    }
+    let built_msg = "Successfully built ${receipt.config}\n"
+    let _ = send_chunk_json(fd, "{\"stream\":${std.json.encode(built_msg)}}")
+    if tag != "" {
+        let tagged_msg = "Successfully tagged $tag\n"
+        let _ = send_chunk_json(fd, "{\"stream\":${std.json.encode(tagged_msg)}}")
+    }
+    let _ = send_chunk_json(fd, "{\"aux\":{\"ID\":${std.json.encode(receipt.config)}}}")
+    let _ = send_chunk_end(fd)
+    true
+}
+
+fn parse_event_bound(raw: str, now_ns: i64) -> i64 fails { runtime.Invalid } {
+    if raw == "" { return 0 }
+    if parse_event_time_ns(raw) is .Some(t) { return t }
+    let d = parse_duration_ns(raw)?
+    now_ns - d.to_i64()
+}
+
+fn api_events(fd: i32, home: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, runtime.Linux }
+{
+    let filters = parse_event_filters(query.get("filters") ?? "")
+    let since_raw = query.get("since") ?? ""
+    let until_raw = query.get("until") ?? ""
+    let now_ns = std.time.wall_ns()
+    let since_ns: i64 = try { parse_event_bound(since_raw, now_ns)? } catch {
+        runtime.Invalid { .. } => return send_error(fd, 400, "invalid since timestamp: $since_raw"),
+    }
+    let until_ns: i64 = try { parse_event_bound(until_raw, now_ns)? } catch {
+        runtime.Invalid { .. } => return send_error(fd, 400, "invalid until timestamp: $until_raw"),
+    }
+    let path = events_file(home)
+    let cursor = EventCursor {}
+    if since_ns == 0 {
+        if (try std.sys.Fs.lstat(path)) is .Ok(info) {
+            cursor.tail = TailCursor { id: info.file_id(), offset: info.len }
+        }
+    }
+    if !send_chunked_start(fd, "application/json") { return false }
+    loop {
+        if !(drain_events(path, mut cursor, filters, since_ns, until_ns, fd) ?? false) { return false }
+        if until_ns > 0 && std.time.wall_ns() >= until_ns {
+            let _ = send_chunk_end(fd)
+            return true
+        }
+        let (closed, _) = runtime.poll2(fd, 0, -1, 0, 50)
+        if closed { return false }
+    }
+}
+
+fn send_file_stream(fd: i32, path: str, length: u64) -> bool
+    needs { std.sys.Fs, runtime.Linux }
+{
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move file)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let sent: u64 = 0
+    while sent < length {
+        chunk.clear()
+        let n = try { std.sys.Fs.read_some(file, mut chunk)? } catch { std.sys.IoError { .. } => return false }
+        if n == 0 || n > length - sent { return false }
+        if !runtime.write_all_fd(fd, chunk.view_of()) { return false }
+        sent += n
+    }
+    true
+}
+
+fn serve_image_archive(fd: i32, home: str, store: str, requested: Vec<str>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let normalized: Vec<str> = []
+    let repo_tags: Vec<str> = []
+    for name in requested {
+        let found = image_lookup(store, name) ?? return send_error(fd, 404, "No such image: $name")
+        normalized.push(found.clone())
+        let tag = if name.starts_with("sha256:") { short_image_name(found) } else { name.clone() }
+        repo_tags.push(tag)
+    }
+    if normalized.len() == 0 { return send_error(fd, 400, "names is required") }
+    let pending = "$home/image-exports"
+    std.sys.Fs.make_dir_all(pending) ?? return send_error(fd, 500, "cannot create image export workspace")
+    let dest = "$pending/export-${std.perf.now_ns()}.tar"
+    defer { let _ = try { std.sys.Fs.remove(dest)?; true } catch { std.sys.IoError { .. } => false } }
+    let _ = try {
+        save_docker_images(store, normalized, repo_tags, dest)?
+        true
+    } catch {
+        oci.Invalid { why } => return send_error(fd, 500, why),
+        std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+    }
+    let info = std.sys.Fs.lstat(dest) ?? return send_error(fd, 500, "cannot read image archive")
+    if !(info.kind is .File) { return send_error(fd, 500, "cannot read image archive") }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Length: ${info.len}\r\nConnection: close\r\nApi-Version: $API_VERSION\r\nServer: husk\r\n\r\n"
+    if !sock_write(fd, head) { return false }
+    send_file_stream(fd, dest, info.len)
+}
+
+fn api_image_load(fd: i32, home: str, store: str, body: Vec<u8>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    if body.len() == 0 { return send_error(fd, 400, "empty image archive") }
+    let pending = "$home/image-exports"
+    std.sys.Fs.make_dir_all(pending) ?? return send_error(fd, 500, "cannot create image import workspace")
+    let src = "$pending/load-${std.perf.now_ns()}.tar"
+    defer { let _ = try { std.sys.Fs.remove(src)?; true } catch { std.sys.IoError { .. } => false } }
+    std.sys.Fs.write(src, body) ?? return send_error(fd, 500, "cannot write image archive")
+    if !send_chunked_start(fd, "application/json") { return false }
+    let loaded = try { load_docker_image(store, src)? } catch {
+        oci.Invalid { why } => {
+            let _ = send_stream_error(fd, why)
+            return true
+        },
+        std.sys.IoError { kind, path } => {
+            let reason = "$path: $kind"
+            let _ = send_stream_error(fd, reason)
+            return true
+        },
+    }
+    for tag in loaded {
+        let message = "Loaded image: $tag\n"
+        let line = "{\"stream\":${std.json.encode(message)}}"
+        let _ = send_chunk_json(fd, line)
+    }
+    let _ = send_chunk_end(fd)
+    true
+}
+
+fn apply_import_changes(mut opts: oci.Options, raw_query: str) fails { runtime.Invalid, oci.Invalid } {
+    apply_image_changes(mut opts, parse_query_values(raw_query, "changes"))?
+}
+
+fn api_image_import(fd: i32, home: str, store: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Clock }
+{
+    let repo = req.query.get("repo") ?? req.query.get("fromImage") ?? ""
+    let tag = req.query.get("tag") ?? ""
+    if repo == "" { return send_error(fd, 400, "repo is required") }
+    if req.body.len() == 0 { return send_error(fd, 400, "empty image archive") }
+    let ref = if tag == "" { repo.clone() } else { "$repo:$tag" }
+    let normalized = bpack.image_name(ref) ?? return send_error(fd, 400, "invalid image name")
+    std.sys.Fs.make_dir_all(home) ?? return send_error(fd, 500, "cannot create import workspace")
+    let temp = try { std.os.temp_dir(home, "import")? } catch { std.os.Errno { .. } => return send_error(fd, 500, "cannot create import workspace") }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let tar = "$temp/rootfs.tar"
+    let root = "$temp/rootfs"
+    std.sys.Fs.write(tar, req.body) ?? return send_error(fd, 500, "cannot write import archive")
+    std.sys.Fs.create_dir_mode(root, 493) ?? return send_error(fd, 500, "cannot create import rootfs")
+    if !extract_archive_to_dir(root, tar) { return send_error(fd, 400, "cannot extract import archive") }
+    let opts = oci.Options { tag: normalized.clone() }
+    let _ = try {
+        apply_import_changes(mut opts, req.raw_query)?
+        true
+    } catch {
+        runtime.Invalid { why } => return send_error(fd, 400, why),
+        oci.Invalid { why } => return send_error(fd, 400, why),
+    }
+    let _ = try {
+        bpack.commit_directory(store, normalized, root, mut opts)?
+        true
+    } catch {
+        oci.Invalid { why } => return send_error(fd, 500, why),
+        std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+    }
+    emit_event(home, Event { kind: "image", action: "import", id: normalized.clone(), attributes: image_attrs(normalized) })
+    if !send_chunked_start(fd, "application/json") { return false }
+    let msg = "{\"stream\":${std.json.encode("Loaded image: $normalized\n")}}"
+    let _ = send_chunk_json(fd, msg)
+    let _ = send_chunk_end(fd)
+    true
+}
+
+fn tag_leaf(name: str) -> (str, str) {
+    // Split the final path segment's tag, preserving registry ports.
+    let slash: u64 = 0
+    let saw_slash = false
+    for i in 0..name.len() { if name.byte(i) == '/' { slash = i + 1; saw_slash = true } }
+    let leaf = if saw_slash { name[slash..name.len()].clone() } else { name.clone() }
+    if leaf.contains(":") {
+        let colon = leaf.split_once(":") ?? std.text.Pair { before: leaf.clone(), after: "" }
+        let base_len = (if saw_slash { slash } else { 0 }) + colon.before.len()
+        (name[0..base_len].clone(), colon.after.clone())
+    } else { (name.clone(), "") }
+}
+
+fn api_image_push(fd: i32, home: str, store: str, name: str, req: HttpRequest) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux }
+{
+    if !send_chunked_start(fd, "application/json") { return false }
+    let query_tag = req.query.get("tag") ?? ""
+    let base_tag = tag_leaf(name)
+    let lookup_name = if query_tag != "" && base_tag.1 == "" { "$name:$query_tag" } else { name.clone() }
+    let normalized = image_lookup(store, lookup_name) ?? {
+        let _ = send_stream_error(fd, "No such image: $name")
+        return true
+    }
+    let dest = if query_tag != "" { "${base_tag.0}:$query_tag" } else if base_tag.1 != "" { name.clone() } else { "${base_tag.0}:latest" }
+    let target = if dest.starts_with("127.0.0.1:") || dest.starts_with("localhost:") { "http://$dest" } else { dest.clone() }
+    let authfile = authfile_resolved()
+    let auth_header = req.headers.get("x-registry-auth") ?? ""
+    let temp = ""
+    if auth_header != "" {
+        let decoded = std.enc.base64_decode_vec(auth_header.into_bytes().view_of(), std.enc.Base64.Standard) ?? []
+        if decoded.len() > 0 {
+            let obj = std.json.decode_bytes<std.json.Value>(decoded.view_of()) ?? .Null
+            if obj is .Object { keys, values } {
+                let _ = keys
+                let user = jstr(obj, "username", "")
+                let pass = jstr(obj, "password", "")
+                let server = jstr(obj, "serveraddress", "")
+                if user != "" {
+                    let key = if server != "" { server } else { base_tag.0 }
+                    let basic = std.enc.base64_str(std.bytes.of_str("$user:$pass").view_of(), std.enc.Base64.Standard)
+                    let config = "{\"auths\":{${std.json.encode(key)}:{\"auth\":\"$basic\"}}}"
+                    let made = try { std.sys.Fs.make_dir_all(home)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = made
+                    let temp_opt: Option<str> = try { Option.Some(std.os.temp_dir(home, "push")?) } catch { std.os.Errno { .. } => Option.None }
+                    if temp_opt is .Some(created) {
+                        temp = created
+                        authfile = "$temp/auth.json"
+                        std.sys.Fs.write(authfile, std.bytes.of_str(config)) ?? { authfile = "" }
+                    }
+                }
+            }
+        }
+    }
+    let result = try {
+        let digest = bpack.push(store, normalized, target, authfile)?
+        let _ = digest
+        true
+    } catch {
+        oci.Invalid { why } => {
+            let _ = send_stream_error(fd, why)
+            if temp != "" { let _ = try { std.sys.Fs.remove_tree(temp)?; true } catch { std.sys.IoError { .. } => false } }
+            return true
+        },
+        std.sys.IoError { kind, path } => {
+            let _ = send_stream_error(fd, "$path: $kind")
+            if temp != "" { let _ = try { std.sys.Fs.remove_tree(temp)?; true } catch { std.sys.IoError { .. } => false } }
+            return true
+        },
+    };
+    let _ = result
+    if temp != "" { let _ = try { std.sys.Fs.remove_tree(temp)?; true } catch { std.sys.IoError { .. } => false } }
+    let msg1 = "{\"status\":\"Pushed\",\"progressDetail\":{},\"id\":${std.json.encode(dest)}}"
+    let _ = send_chunk_json(fd, msg1)
+    let msg2 = "{\"status\":\"digest: pushed\",\"progressDetail\":{},\"id\":${std.json.encode(dest)}}"
+    let _ = send_chunk_json(fd, msg2)
+    let _ = send_chunk_end(fd)
+    emit_event(home, Event { kind: "image", action: "push", id: normalized.clone(), attributes: image_attrs(normalized) })
+    true
+}
+
+fn api_images_search(fd: i32, query: Map<str, str>) -> bool
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux }
+{
+    let term = query.get("term") ?? ""
+    if term == "" { return send_error(fd, 400, "term is required") }
+    let limit = std.text.parse_u64(query.get("limit") ?? "25") ?? 25
+    let results = try { search_dockerhub(term, limit)? } catch {
+        runtime.Invalid { why } => return send_error(fd, 500, why),
+    }
+    let rows: Vec<str> = []
+    for r in results {
+        let official = if r.official { "true" } else { "false" }
+        let automated = if r.automated { "true" } else { "false" }
+        rows.push("{\"description\":${std.json.encode(r.description)},\"is_official\":$official,\"is_automated\":$automated,\"name\":${std.json.encode(r.name)},\"star_count\":${r.stars}}")
+    }
+    send_json(fd, 200, "[${std.text.join(rows, ",")}]")
+}
+
+fn route_images(fd: i32, home: str, store: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux }
+{
+    if req.path == "/images/json" && req.method == "GET" { return api_images_list(fd, store) }
+    if req.path == "/images/search" && req.method == "GET" { return api_images_search(fd, req.query) }
+    if req.path == "/images/prune" && req.method == "POST" {
+        let _ = try { bpack.prune(store, false)?; true } catch { oci.Invalid { .. } => false, std.sys.IoError { .. } => false }
+        return send_json(fd, 200, "{\"ImagesDeleted\":[],\"SpaceReclaimed\":0}")
+    }
+    if req.path == "/images/get" && req.method == "GET" {
+        return serve_image_archive(fd, home, store, parse_query_values(req.raw_query, "names"))
+    }
+    if req.path == "/images/load" && req.method == "POST" {
+        return api_image_load(fd, home, store, req.body)
+    }
+    if req.path == "/images/create" && req.method == "POST" {
+        if req.query.contains("fromSrc") || req.query.contains("repo") {
+            return api_image_import(fd, home, store, req)
+        }
+        let from = req.query.get("fromImage") ?? ""
+        let tag = req.query.get("tag") ?? ""
+        if from == "" { return send_error(fd, 400, "fromImage is required") }
+        let ref = if tag == "" { from.clone() } else { "$from:$tag" }
+        if !send_chunked_start(fd, "application/json") { return false }
+        let authfile = authfile_resolved()
+        let pulled = try { bpack.pull_image(store, ref, authfile)? } catch {
+            oci.Invalid { why } => {
+                let _ = send_chunk_json(fd, stream_error_line(why))
+                return false
+            },
+            std.sys.IoError { kind, path } => {
+                let reason = "$path: $kind"
+                let _ = send_chunk_json(fd, stream_error_line(reason))
+                return false
+            },
+        };
+        let _ = send_chunk_json(fd, "{\"status\":\"Downloaded newer image for $pulled\"}")
+        emit_event(home, Event { kind: "image", action: "pull", id: pulled.clone(), attributes: image_attrs(pulled) })
+        let _ = send_chunk_end(fd)
+        return true
+    }
+    if req.path.starts_with("/images/") {
+        let rest = std.text.strip_prefix(req.path, "/images/") ?? ""
+        if rest.ends_with("/json") && req.method == "GET" {
+            let raw = std.text.strip_suffix(rest, "/json") ?? ""
+            return api_image_inspect(fd, store, percent_decode(raw))
+        }
+        if rest.ends_with("/push") && req.method == "POST" {
+            let raw = std.text.strip_suffix(rest, "/push") ?? ""
+            return api_image_push(fd, home, store, percent_decode(raw), req)
+        }
+        if rest.ends_with("/get") && req.method == "GET" {
+            let raw = std.text.strip_suffix(rest, "/get") ?? ""
+            return serve_image_archive(fd, home, store, [percent_decode(raw)])
+        }
+        if req.method == "DELETE" {
+            let name = image_lookup(store, percent_decode(rest))
+            if name is .Some(found) {
+                let _ = try { bpack.remove_image(store, found)?; true } catch {
+                    oci.Invalid { why } => return send_error(fd, 400, why),
+                    std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+                }
+                let id = image_id(found)
+                emit_event(home, Event { kind: "image", action: "delete", id: found.clone(), attributes: image_attrs(found) })
+                return send_json(fd, 200, "[{\"Deleted\":${std.json.encode(id)}}]")
+            }
+            return send_error(fd, 404, "No such image: ${percent_decode(rest)}")
+        }
+    }
+    send_error(fd, 404, "page not found")
+}
+
+fn route_volumes(fd: i32, home: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, runtime.Linux, std.sys.Clock, std.os.Libc }
+{
+    if req.path == "/volumes" && req.method == "GET" {
+        let parts: Vec<str> = []
+        for name in list_volumes(home) ?? [] {
+            parts.push(volume_json(home, name))
+        }
+        return send_json(fd, 200, "{\"Volumes\":[${std.text.join(parts, ",")}],\"Warnings\":[]}")
+    }
+    if req.path == "/volumes/prune" && req.method == "POST" {
+        let root_user = runtime.Linux.uid() == 0
+        let _ = root_user
+        let deleted: Vec<str> = []
+        for name in list_volumes(home) ?? [] {
+            let removed = try { remove_volume(home, name, true)?; true } catch { runtime.Invalid { .. } => false, std.sys.IoError { .. } => false }
+            if removed { deleted.push(name.clone()); emit_event(home, Event { kind: "volume", action: "destroy", id: name.clone(), attributes: volume_attrs(name) }) }
+        }
+        return send_json(fd, 200, "{\"VolumesDeleted\":${std.json.encode(deleted)},\"SpaceReclaimed\":0}")
+    }
+    if req.path == "/volumes/create" && req.method == "POST" {
+        let root = std.json.decode_bytes<std.json.Value>(req.body) ?? .Null
+        let driver = jstr(root, "Driver", "")
+        if driver != "" && driver != "local" {
+            return send_error(fd, 400, "unsupported volume driver: $driver")
+        }
+        let requested = jstr(root, "Name", "")
+        let name = if requested == "" {
+            generate_volume_name(home) ?? return send_error(fd, 500, "cannot allocate volume name")
+        } else {
+            requested
+        }
+        let root_user = runtime.Linux.uid() == 0
+        ensure_volume(home, name, root_user, 0, 0) ?? return send_error(fd, 400, "cannot create volume: $name")
+        emit_event(home, Event { kind: "volume", action: "create", id: name.clone(), attributes: volume_attrs(name) })
+        return send_json(fd, 201, volume_json(home, name))
+    }
+    if req.path.starts_with("/volumes/") {
+        let rest = std.text.strip_prefix(req.path, "/volumes/") ?? ""
+        let name = percent_decode(rest)
+        if name == "" { return send_error(fd, 404, "page not found") }
+        if req.method == "GET" {
+            validate_volume_name(name) ?? return send_error(fd, 404, "No such volume: $name")
+            if !(std.sys.Fs.exists(volume_path(home, name)) ?? false) {
+                return send_error(fd, 404, "No such volume: $name")
+            }
+            return send_json(fd, 200, volume_json(home, name))
+        }
+        if req.method == "DELETE" {
+            let force = query_bool(req.query, "force")
+            let _ = try {
+                remove_volume(home, name, force)?
+                true
+            } catch {
+                runtime.Invalid { why } => {
+                    if why.starts_with("no such volume") { return send_error(fd, 404, why) }
+                    return send_error(fd, 409, why)
+                },
+                std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+            };
+            emit_event(home, Event { kind: "volume", action: "destroy", id: name.clone(), attributes: volume_attrs(name) })
+            return send_no_content(fd, 204)
+        }
+    }
+    send_error(fd, 404, "page not found")
+}
+
+fn docker_network_json(home: str, cfg: NetworkConfig) -> str needs { std.sys.Fs } {
+    let ipam_config = if cfg.ip6_subnet != "" {
+        "[{\"Subnet\":${std.json.encode(cfg.subnet)},\"Gateway\":${std.json.encode(cfg.gateway)}},{\"Subnet\":${std.json.encode(cfg.ip6_subnet)},\"Gateway\":${std.json.encode(cfg.ip6_gateway)}}]"
+    } else if cfg.subnet != "" {
+        "[{\"Subnet\":${std.json.encode(cfg.subnet)},\"Gateway\":${std.json.encode(cfg.gateway)}}]"
+    } else { "[]" }
+    let containers: Vec<str> = []
+    for name in network_containers(home, cfg.name) {
+        let dir = container_path(home, name)
+        let c = read_config(dir) ?? continue
+        let (cip, cip6, c_prefix) = container_network_address(c, cfg.name)
+        let ip = if cip != "" && !cip.contains("/") { "$cip/$c_prefix" } else { cip }
+        let ip6 = if cip6 != "" && !cip6.contains("/") { "$cip6/64" } else { cip6 }
+        let entry = "{\"Name\":${std.json.encode(name)},\"IPv4Address\":${std.json.encode(ip)},\"IPv6Address\":${std.json.encode(ip6)},\"MacAddress\":\"\"}"
+        containers.push("${std.json.encode(name)}:$entry")
+    }
+    let enable_v6 = if cfg.ip6_subnet != "" { "true" } else { "false" }
+    "{\"Name\":${std.json.encode(cfg.name)},\"Id\":${std.json.encode(cfg.id)},\"Created\":\"1970-01-01T00:00:00Z\",\"Scope\":\"local\",\"Driver\":${std.json.encode(cfg.driver)},\"EnableIPv6\":$enable_v6,\"IPAM\":{\"Driver\":\"default\",\"Config\":$ipam_config,\"Options\":null},\"Internal\":false,\"Attachable\":false,\"Ingress\":false,\"ConfigFrom\":{\"Network\":\"\"},\"ConfigOnly\":false,\"Containers\":{${std.text.join(containers, ",")}},\"Options\":{},\"Labels\":${labels_json(cfg.labels)}}"
+}
+
+fn network_membership(fd: i32, home: str, network: str, body: Vec<u8>, connect: bool) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    let root = std.json.decode_bytes<std.json.Value>(body) ?? .Null
+    let container = jstr(root, "Container", "")
+    if container == "" { return send_error(fd, 400, "Container is required") }
+    let _ = try {
+        if connect { connect_network(home, network, container)? } else { disconnect_network(home, network, container)? }
+        true
+    } catch {
+        runtime.Invalid { why } => return send_error(fd, 404, why),
+        std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+        std.Malformed { .. } => return send_error(fd, 400, "invalid request"),
+    };
+    send_json(fd, 200, "")
+}
+
+fn route_networks(fd: i32, home: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    if req.path == "/networks" && req.method == "GET" {
+        let filters = parse_query_filters(req.query.get("filters") ?? "")
+        let parts: Vec<str> = []
+        for net in list_network_configs(home) ?? [] {
+            let matched = true
+            filters.for_each { key, values => {
+                if matched {
+                    if key == "name" {
+                        if !filter_has_match(values, |value| -> bool { net.name.contains(value) }) { matched = false }
+                    } else if key == "id" {
+                        if !filter_has_match(values, |value| -> bool { net.id.starts_with(value) || net.name.starts_with(value) }) { matched = false }
+                    } else if key == "driver" {
+                        if !filter_has_match(values, |value| -> bool { net.driver == value }) { matched = false }
+                    } else if key == "label" {
+                        let any = filter_has_match(values, |value| -> bool {
+                            let pair = value.split_once("=") ?? std.text.Pair { before: value.clone(), after: "" }
+                            if value.contains("=") {
+                                (net.labels.get(pair.before) ?? "") == pair.after
+                            } else {
+                                net.labels.contains(pair.before)
+                            }
+                        })
+                        if !any { matched = false }
+                    } else if key == "type" {
+                        if !filter_has_match(values, |value| -> bool {
+                            if value == "builtin" { builtin_network(net.name) }
+                            else if value == "custom" { !builtin_network(net.name) }
+                            else { true }
+                        }) { matched = false }
+                    }
+                }
+            } }
+            if matched { parts.push(docker_network_json(home, net)) }
+        }
+        return send_json(fd, 200, "[${std.text.join(parts, ",")}]")
+    }
+    if req.path == "/networks/create" && req.method == "POST" {
+        let root = std.json.decode_bytes<std.json.Value>(req.body) ?? .Null
+        let name = jstr(root, "Name", "")
+        if name == "" { return send_error(fd, 400, "network name is required") }
+        let driver = jstr(root, "Driver", "")
+        if driver == "" { driver = "bridge" }
+        let subnet = ""
+        let gateway = ""
+        let ip6_subnet = ""
+        let ip6_gateway = ""
+        let ipam = jget(root, "IPAM")
+        match jget(ipam, "Config") {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let sub = jstr(item, "Subnet", "")
+                    if sub == "" { continue }
+                    if sub.contains(":") {
+                        if ip6_subnet == "" {
+                            ip6_subnet = sub
+                            ip6_gateway = jstr(item, "Gateway", "")
+                        }
+                    } else if subnet == "" {
+                        subnet = sub
+                        gateway = jstr(item, "Gateway", "")
+                    }
+                }
+            },
+            _ => (),
+        }
+        let cfg = NetworkConfig {
+            name: name.clone(),
+            id: network_id(name),
+            driver: driver.clone(),
+            subnet,
+            gateway,
+            ip6_subnet,
+            ip6_gateway,
+            labels: jmap(root, "Labels"),
+        }
+        let _ = try {
+            create_network(home, cfg)?
+            true
+        } catch {
+            runtime.Invalid { why } => {
+                if why.contains("already exists") { return send_error(fd, 409, why) }
+                return send_error(fd, 400, why)
+            },
+            std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+        }
+        let id = network_id(name)
+        emit_event(home, Event { kind: "network", action: "create", id: id.clone(), attributes: [("name", name.clone()), ("type", driver)] })
+        return send_json(fd, 201, "{\"Id\":${std.json.encode(id)},\"Warning\":\"\"}")
+    }
+    if req.path == "/networks/prune" && req.method == "POST" {
+        let deleted: Vec<str> = []
+        for net in list_network_configs(home) ?? [] {
+            if builtin_network(net.name) { continue }
+            if network_containers(home, net.name).len() == 0 {
+                let removed = try { remove_network(home, net.name, true)?; true } catch { runtime.Invalid { .. } => false, std.sys.IoError { .. } => false }
+                if removed { cleanup_network_bridge(home, net); deleted.push(net.name.clone()) }
+            }
+        }
+        let quoted = std.json.encode(deleted)
+        return send_json(fd, 200, "{\"NetworksDeleted\":$quoted}")
+    }
+    if req.path.starts_with("/networks/") {
+        let rest = std.text.strip_prefix(req.path, "/networks/") ?? ""
+        let slash = rest.split_once("/") ?? std.text.Pair { before: rest.clone(), after: "" }
+        let query_id = percent_decode(slash.before)
+        let action = slash.after
+        let net = find_network(home, query_id) ?? return send_error(fd, 404, "network $query_id not found")
+        if action == "" && req.method == "GET" {
+            return send_json(fd, 200, docker_network_json(home, net))
+        }
+        if action == "" && req.method == "DELETE" {
+            if builtin_network(net.name) { return send_error(fd, 403, "network ${net.name} is a built-in network") }
+            let force = query_bool(req.query, "force")
+            let _ = try {
+                remove_network(home, net.name, force)?
+                true
+            } catch {
+                runtime.Invalid { why } => return send_error(fd, 403, why),
+                std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+            };
+            cleanup_network_bridge(home, net)
+            emit_event(home, Event { kind: "network", action: "destroy", id: net.id.clone(), attributes: [("name", net.name.clone()), ("type", net.driver.clone())] })
+            return send_no_content(fd, 204)
+        }
+        if action == "connect" && req.method == "POST" {
+            return network_membership(fd, home, net.name, req.body, true)
+        }
+        if action == "disconnect" && req.method == "POST" {
+            return network_membership(fd, home, net.name, req.body, false)
+        }
+    }
+    send_error(fd, 404, "page not found")
+}
+
+fn api_container_restart(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let timeout: u64 = std.text.parse_u64(query.get("t") ?? "10") ?? 10
+    stop_container(home, name, timeout) ?? return send_error(fd, 404, "No such container: $name")
+    let code = start_container(home, name, true) ?? return send_error(fd, 500, "cannot start container: $name")
+    if code != 0 { return send_error(fd, 500, "cannot start container: $name") }
+    send_no_content(fd, 204)
+}
+
+fn api_container_pause(fd: i32, home: str, name: str, pause: bool) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let _ = try {
+        if pause { pause_container(home, name)? } else { unpause_container(home, name)? }
+        true
+    } catch {
+        runtime.Invalid { why } => return send_error(fd, 409, why),
+        std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+        std.Malformed { .. } => return send_error(fd, 400, "invalid container state"),
+    };
+    send_no_content(fd, 204)
+}
+
+fn api_container_rename(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let target = query.get("name") ?? ""
+    if target == "" { return send_error(fd, 400, "name is required") }
+    let _ = try {
+        rename_container(home, name, target)?
+        true
+    } catch {
+        runtime.Invalid { why } => {
+            if why.starts_with("no such container") { return send_error(fd, 404, why) }
+            return send_error(fd, 409, why)
+        },
+        std.sys.IoError { kind, path } => return send_error(fd, 500, "$path: $kind"),
+        std.Malformed { .. } => return send_error(fd, 400, "invalid container state"),
+    };
+    send_no_content(fd, 204)
+}
+
+fn api_container_top(fd: i32, home: str, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let state = read_live_state(home, dir) ?? return send_error(fd, 500, "cannot read state")
+    let _ = running_process(state, name) ?? return send_error(fd, 409, "Container $name is not running")
+    send_json(fd, 200, top_json(state.pid.to_i32()))
+}
+
+fn api_container_stats(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read config")
+    let state = read_live_state(home, dir) ?? return send_error(fd, 500, "cannot read state")
+    let _ = running_process(state, name) ?? return send_error(fd, 409, "Container $name is not running")
+    let stream = query_bool(query, "stream")
+    if !stream {
+        return send_json(fd, 200, stats_json(home, dir, name, config, state))
+    }
+    if !send_chunked_start(fd, "application/json") { return false }
+    loop {
+        let live = read_live_state(home, dir) ?? break
+        if live.status != "running" && live.status != "starting" && live.status != "restarting" { break }
+        let body = stats_json(home, dir, name, config, live)
+        if !send_chunk_json(fd, body) { return false }
+        sleep_ms(1000)
+    }
+    send_chunk_end(fd)
+    true
+}
+
+fn send_tar_file(fd: i32, path: str, extra_headers: str) -> bool
+    needs { std.sys.Fs, runtime.Linux }
+{
+    let info = std.sys.Fs.lstat(path) ?? return send_error(fd, 500, "cannot read archive")
+    if !(info.kind is .File) { return send_error(fd, 500, "cannot read archive") }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-tar\r\nContent-Length: ${info.len}\r\nConnection: close\r\nApi-Version: $API_VERSION\r\nServer: husk\r\n$extra_headers\r\n"
+    if !sock_write(fd, head) { return false }
+    send_file_stream(fd, path, info.len)
+}
+
+fn api_container_export(fd: i32, home: str, name: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read config")
+    let temp = try { std.os.temp_dir(home, "export")? } catch { std.os.Errno { .. } => return send_error(fd, 500, "cannot create export workspace") }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let dest = "$temp/rootfs.tar"
+    if !archive_export(config, "/", dest) { return send_error(fd, 500, "cannot export container rootfs") }
+    send_tar_file(fd, dest, "")
+}
+
+fn api_container_archive_get(fd: i32, home: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read config")
+    let path = query.get("path") ?? "/"
+    let temp = try { std.os.temp_dir(home, "archive")? } catch { std.os.Errno { .. } => return send_error(fd, 500, "cannot create archive workspace") }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let dest = "$temp/archive.tar"
+    let stat_path = "$temp/stat.json"
+    if !stat_container_path(config, path, stat_path) { return send_error(fd, 404, "Could not find the file $path in container $name") }
+    let stat_text = read_text_bounded_optional(stat_path, MAX_METADATA_BYTES) ?? return send_error(fd, 500, "cannot stat path")
+    if !archive_export(config, path, dest) { return send_error(fd, 404, "Could not find the file $path in container $name") }
+    let stat_bytes = stat_text.into_bytes()
+    let encoded = std.enc.base64_str(stat_bytes.view_of(), std.enc.Base64.Standard)
+    send_tar_file(fd, dest, "X-Docker-Container-Path-Stat: $encoded\r\n")
+}
+
+fn api_container_archive_put(fd: i32, home: str, name: str, query: Map<str, str>, body: Vec<u8>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read config")
+    let path = query.get("path") ?? ""
+    if path == "" { return send_error(fd, 400, "path is required") }
+    if body.len() == 0 { return send_error(fd, 400, "empty archive") }
+    let temp = try { std.os.temp_dir(home, "archive")? } catch { std.os.Errno { .. } => return send_error(fd, 500, "cannot create archive workspace") }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let src = "$temp/archive.tar"
+    std.sys.Fs.write(src, body) ?? return send_error(fd, 500, "cannot write archive")
+    if !archive_import(config, src, path) { return send_error(fd, 400, "cannot extract archive into $path") }
+    send_no_content(fd, 200)
+}
+
+fn api_container_changes(fd: i32, home: str, store: str, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read config")
+    let temp = try { std.os.temp_dir(home, "changes")? } catch { std.os.Errno { .. } => return send_error(fd, 500, "cannot create changes workspace") }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let out = "$temp/changes.json"
+    if !compute_changes(home, store, config, out) { return send_error(fd, 500, "cannot compute container changes") }
+    let body = read_text_bounded_optional(out, MAX_METADATA_BYTES) ?? "[]"
+    send_json(fd, 200, body)
+}
+
+fn api_container_commit(fd: i32, home: str, store: str, name: str, query: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Clock }
+{
+    let dir = container_dir_optional(home, name) ?? return send_error(fd, 404, "No such container: $name")
+    let config = read_config(dir) ?? return send_error(fd, 500, "cannot read config")
+    let repo = query.get("repo") ?? ""
+    let tag = query.get("tag") ?? ""
+    if repo == "" { return send_error(fd, 400, "repo is required") }
+    let ref = if tag == "" { repo.clone() } else { "$repo:$tag" }
+    let normalized = bpack.image_name(ref) ?? return send_error(fd, 400, "invalid image name")
+    if !commit_container_rootfs(config, store, normalized) { return send_error(fd, 500, "cannot commit container") }
+    let id = image_id(normalized)
+    emit_event(home, Event { kind: "image", action: "commit", id: normalized.clone(), attributes: image_attrs(normalized) })
+    send_json(fd, 201, "{\"Id\":${std.json.encode(id)}}")
+}
+
+fn api_containers_prune(fd: i32, home: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let deleted: Vec<str> = []
+    for name in list_containers(home) ?? [] {
+        let dir = container_path(home, name)
+        let st = read_live_state(home, dir) ?? continue
+        if container_active(st) { continue }
+        let removed = try { remove_container(home, name, false)?; true } catch { runtime.Invalid { .. } => false, std.sys.IoError { .. } => false }
+        if removed { deleted.push(name.clone()) }
+    }
+    send_json(fd, 200, "{\"ContainersDeleted\":${std.json.encode(deleted)},\"SpaceReclaimed\":0}")
+}
+
+fn route_containers(fd: i32, home: str, store: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+{
+    if req.path == "/containers/json" && req.method == "GET" { return api_containers_list(fd, home, req.query) }
+    if req.path == "/containers/prune" && req.method == "POST" { return api_containers_prune(fd, home) }
+    if req.path == "/containers/create" && req.method == "POST" {
+        return api_container_create(fd, home, store, req.query, req.body)
+    }
+    if req.path.starts_with("/containers/") {
+        let rest = std.text.strip_prefix(req.path, "/containers/") ?? ""
+        let slash = rest.split_once("/") ?? std.text.Pair { before: rest.clone(), after: "" }
+        let name = percent_decode(slash.before)
+        let action = slash.after
+        if action == "json" && req.method == "GET" { return api_container_inspect(fd, home, name) }
+        if action == "start" && req.method == "POST" { return api_container_start(fd, home, name) }
+        if action == "stop" && req.method == "POST" { return api_container_stop(fd, home, name, req.query) }
+        if action == "kill" && req.method == "POST" { return api_container_kill(fd, home, name, req.query) }
+        if action == "" && req.method == "DELETE" { return api_container_rm(fd, home, name, req.query) }
+        if action == "logs" && req.method == "GET" { return api_container_logs(fd, home, name, req.query) }
+        if action == "attach" && req.method == "POST" { return api_container_attach(fd, home, name, req.query) }
+        if action == "wait" && (req.method == "POST" || req.method == "GET") { return api_container_wait(fd, home, name) }
+        if action == "exec" && req.method == "POST" { return api_container_exec_create(fd, home, name, req.body) }
+        if action == "resize" { return api_container_resize(fd, home, name, req.query) }
+        if action == "restart" && req.method == "POST" { return api_container_restart(fd, home, name, req.query) }
+        if action == "pause" && req.method == "POST" { return api_container_pause(fd, home, name, true) }
+        if action == "unpause" && req.method == "POST" { return api_container_pause(fd, home, name, false) }
+        if action == "rename" && req.method == "POST" { return api_container_rename(fd, home, name, req.query) }
+        if action == "top" && req.method == "GET" { return api_container_top(fd, home, name) }
+        if action == "stats" && req.method == "GET" { return api_container_stats(fd, home, name, req.query) }
+        if action == "export" && req.method == "GET" { return api_container_export(fd, home, name) }
+        if action == "changes" && req.method == "GET" { return api_container_changes(fd, home, store, name) }
+        if action == "commit" && req.method == "POST" { return api_container_commit(fd, home, store, name, req.query) }
+        if action == "archive" && req.method == "GET" { return api_container_archive_get(fd, home, name, req.query) }
+        if action == "archive" && req.method == "PUT" { return api_container_archive_put(fd, home, name, req.query, req.body) }
+    }
+    send_error(fd, 404, "page not found")
+}
+
+fn api_metrics(fd: i32, home: str, store: str) -> bool
+    needs { std.sys.Fs, runtime.Linux }
+{
+    let total: u64 = 0
+    let running: u64 = 0
+    let paused: u64 = 0
+    let created: u64 = 0
+    let exited: u64 = 0
+    for name in list_containers(home) ?? [] {
+        let st = read_state(container_path(home, name)) ?? continue
+        total += 1
+        if st.status == "running" && st.paused { paused += 1 }
+        else if st.status == "running" || st.status == "starting" || st.status == "restarting" { running += 1 }
+        else if st.status == "created" { created += 1 }
+        else { exited += 1 }
+    }
+    let images: u64 = try { bpack.images(store)?.len() } catch {
+        oci.Invalid { .. } => 0u64,
+        std.sys.IoError { .. } => 0u64,
+    }
+    let volumes = list_volumes(home) ?? []
+    let networks = list_network_configs(home) ?? []
+    let body = "# HELP husk_up Daemon liveness.\n# TYPE husk_up gauge\nhusk_up 1\n# HELP husk_containers_total Container count by state.\n# TYPE husk_containers_total gauge\nhusk_containers_total{status=\"running\"} $running\nhusk_containers_total{status=\"paused\"} $paused\nhusk_containers_total{status=\"created\"} $created\nhusk_containers_total{status=\"exited\"} $exited\n# HELP husk_containers_count Total known containers.\n# TYPE husk_containers_count gauge\nhusk_containers_count $total\n# HELP husk_images_total Local images.\n# TYPE husk_images_total gauge\nhusk_images_total $images\n# HELP husk_volumes_total Volumes.\n# TYPE husk_volumes_total gauge\nhusk_volumes_total ${volumes.len()}\n# HELP husk_networks_total Custom networks.\n# TYPE husk_networks_total gauge\nhusk_networks_total ${networks.len()}\nhusk_build_info{version=\"0.1.0\"} 1\n"
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nApi-Version: $API_VERSION\r\nServer: husk\r\n\r\n"
+    sock_write(fd, head) && sock_write(fd, body)
+}
+
+fn dispatch(fd: i32, home: str, store: str, req: HttpRequest) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+{
+    if req.path == "/_ping" { return api_ping(fd, req.method) }
+    if req.path == "/events" && req.method == "GET" { return api_events(fd, home, req.query) }
+    if req.path == "/version" { return api_version(fd) }
+    if req.path == "/info" { return api_info(fd, home, store) }
+    if req.path == "/metrics" && req.method == "GET" { return api_metrics(fd, home, store) }
+    if req.path == "/build" && req.method == "POST" { return api_build(fd, home, store, req) }
+    if req.path == "/commit" && req.method == "POST" {
+        let container = req.query.get("container") ?? ""
+        if container == "" { return send_error(fd, 400, "container is required") }
+        return api_container_commit(fd, home, store, container, req.query)
+    }
+    if req.path == "/images" || req.path.starts_with("/images/") { return route_images(fd, home, store, req) }
+    if req.path == "/containers" || req.path.starts_with("/containers/") { return route_containers(fd, home, store, req) }
+    if req.path == "/volumes" || req.path.starts_with("/volumes/") { return route_volumes(fd, home, req) }
+    if req.path == "/exec" || req.path.starts_with("/exec/") { return route_exec(fd, home, req) }
+    if req.path == "/networks" || req.path.starts_with("/networks/") { return route_networks(fd, home, req) }
+    send_error(fd, 404, "page not found")
+}
+
+fn handle_connection(fd: i32, home: str, store: str, session_scope: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+{
+    let req = read_request(fd) ?? {
+        std.sys.Stdio.eprintln("CONN parse fail")
+        let _ = send_error(fd, 400, "bad request")
+        return
+    }
+    if req.path == "/grpc" && req.method == "POST" {
+        buildkit_handle_grpc(fd, store, session_scope)
+        return
+    }
+    if req.path == "/session" && req.method == "POST" {
+        if (std.sys.Env.var("HUSK_BUILDKIT_TRACE") ?? "") != "" {
+            std.sys.Stdio.eprintln("buildkit-trace: opening session")
+        }
+        buildkit_session_run(fd, req.headers, session_scope)
+        return
+    }
+    let _ = dispatch(fd, home, store, req)
+}
+
+fn socket_activated_fd() -> i32 needs { std.sys.Env, runtime.Linux } {
+    if (std.sys.Env.var("LISTEN_FDS") ?? "") != "1" { return -1 }
+    let listen_pid = std.sys.Env.var("LISTEN_PID") ?? ""
+    if listen_pid != "${runtime.Linux.pid()}" { return -1 }
+    3
+}
+
+pub fn cmd_daemon(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid, oci.Invalid, std.sys.IoError }
+{
+    let home = required_home()?
+    let store = required_store()?
+    // Inherited by connection handlers only. Identical session IDs on two
+    // daemon instances must not name the same filesync control socket.
+    let nonce = std.sys.Random.bytes(32) ?? fail runtime.Invalid { why: "cannot initialize session scope" }
+    let session_scope = oci.digest(nonce.view_of())
+    let socket_path = "$home/husk.sock"
+    if words.len() == 2 && (words[0] == "--socket" || words[0] == "-H") {
+        socket_path = words[1].clone()
+    } else if words.len() != 0 {
+        fail runtime.Invalid { why: USAGE }
+    }
+    let activated = socket_activated_fd()
+    let addr = runtime.SockAddrUn { family: 1, path: [0; 108] }
+    let fd: i32 = if activated >= 0 {
+        activated
+    } else {
+        let parent = std.path.parent(socket_path) ?? ""
+        if parent != "" { std.sys.Fs.make_dir_all(parent)? }
+        let _ = try { std.sys.Fs.remove(socket_path)? } catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .NotFound { std.sys.Stdio.eprintln("husk: warning: cannot remove old socket $path: $kind") }
+            },
+        }
+        if socket_path.len() > 107 { fail runtime.Invalid { why: "socket path too long" } }
+        let sock = runtime.Linux.socket(1, 1 | runtime.SOCK_CLOEXEC, 0) ?? fail runtime.Invalid { why: "cannot create daemon socket" }
+        for i in 0..socket_path.len() { addr.path[i] = socket_path.byte(i) }
+        let _ = runtime.Linux.bind_un(sock, addr, (2 + socket_path.len() + 1).to_u32()) ?? fail runtime.Invalid { why: "cannot bind daemon socket" }
+        let _ = runtime.Linux.listen(sock, 64) ?? fail runtime.Invalid { why: "cannot listen on daemon socket" }
+        sock
+    }
+    defer { let _ = runtime.Linux.close(fd) }
+    let _ = resurrect_containers(home)
+    std.sys.Stdio.eprintln("husk daemon listening on unix://$socket_path")
+    let final_code: u8 = loop {
+        if fd < 0 { break 1u8 }
+        // Reap finished connection handlers without touching SIGCHLD.
+        loop {
+            let st = std.sys.SpawnStatus { value: 0 }
+            let got = try { runtime.Linux.wait(-1, mut st, 1)? } catch {
+                std.os.Errno { .. } => 0,
+            };
+            if got <= 0 { break }
+        }
+        let addr_len: u32 = 110
+        let accepted = try { runtime.Linux.accept4(fd, mut addr, mut addr_len, runtime.SOCK_CLOEXEC)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail runtime.Invalid { why: "daemon accept failed: errno $code" }
+            },
+        }
+        let child = runtime.Linux.fork() ?? {
+            let _ = runtime.Linux.close(accepted)
+            continue
+        }
+        if child == 0 {
+            let _ = runtime.Linux.close(fd)
+            handle_connection(accepted, home, store, session_scope)
+            let _ = runtime.Linux.close(accepted)
+            runtime.exit_process(0)
+        }
+        let _ = runtime.Linux.close(accepted)
+    }
+    final_code
+}

@@ -1,0 +1,262 @@
+namespace bpack
+
+@derive(Copy, Eq, Hash)
+struct Inode { dev: u64, ino: u64, uid: u64, gid: u64 }
+
+struct Tree {
+    data: Vec<u8> = []
+    paths: oci.Paths = oci.Paths {}
+    links: Map<Inode, str> = Map.new()
+    names: Vec<u8> = Vec.filled(65536, 0u8)
+    value: Vec<u8> = Vec.filled(65536, 0u8)
+    entries: u64 = 0
+    bytes: u64 = 0
+    max_entries: u64 = MAX_TREE_ENTRIES
+    max_bytes: u64 = MAX_TREE_BYTES
+}
+
+fn add(mut tree: Tree, opts: oci.Options, src: str, dst: str, depth: u64)
+    needs { std.sys.Fs, LinuxAttrs } fails { std.sys.IoError, oci.Invalid }
+{
+    if depth > 256 { fail oci.Invalid { why: "tree too deep: $src" } }
+    let st = std.sys.Fs.stat(src)?
+    if dst == "" && !(st.kind is .Dir) { fail oci.Invalid { why: "only a directory can map to /" } }
+    if dst != "" {
+        let owner = oci.ownership(mut tree.paths, opts, dst)
+        let mode: Option<u32> = if depth == 0 && st.kind is .Dir { .Some(493) } else { .None }
+        if st.kind is .Dir { let _ = tree.paths.dirs.insert(dst.clone()) }
+        else { let _ = tree.paths.leaves.insert(dst.clone()) }
+        emit_path(mut tree, src, dst, st, CopyMode { owner, mode })?
+    }
+    if st.kind is .Dir {
+        for name in list_names(src)? {
+            oci.check_name(name)?
+            let path = if dst == "" { name.clone() } else { "$dst/$name" }
+            add(mut tree, opts, "$src/$name", path, depth + 1)?
+        }
+    }
+}
+
+fn pack(opts: oci.Options) -> Vec<u8> needs { std.sys.Fs, LinuxAttrs } fails { std.sys.IoError, oci.Invalid } {
+    let tree = Tree {}
+    for pair in opts.copies {
+        oci.parents(mut tree.data, mut tree.paths, opts, pair.after, false)?
+        let src = std.sys.Fs.resolve(pair.before)?
+        add(mut tree, opts, src, pair.after, 0)?
+    }
+    oci.parents(mut tree.data, mut tree.paths, opts, oci.image_path(opts.cwd)?, true)?
+    if tree.paths.applied != opts.owners.len() { fail oci.Invalid { why: "owner override names an absent path" } }
+    let Tree { data, .. } = move tree
+    oci.finish_tar(mut data)
+    data
+}
+
+
+struct LayerInfo { id: str, size: u64 }
+
+struct LayerSink {
+    raw: i32
+    h: std.crypto.Sha256
+    size: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn new_sink(raw: i32) -> LayerSink {
+    LayerSink { raw, h: std.crypto.Sha256.new(), buf: std.bytes.Bytes.with_capacity(65536) }
+}
+
+fn sink_write(mut sink: LayerSink, bytes: [u8]) needs { LinuxBuild } fails { std.sys.IoError } {
+    if bytes.len() == 0 { return }
+    sink.h.update(bytes)
+    sink.size += bytes.len()
+    if sink.buf.len() == 0 && bytes.len() >= 65536 {
+        write_raw_all(sink.raw, bytes)?
+        return
+    }
+    sink.buf.push_bytes(bytes)
+    if sink.buf.len() >= 65536 {
+        write_raw_all(sink.raw, sink.buf.view_of())?
+        sink.buf.clear()
+    }
+}
+
+fn sink_flush(mut sink: LayerSink) needs { LinuxBuild } fails { std.sys.IoError } {
+    if sink.buf.len() == 0 { return }
+    write_raw_all(sink.raw, sink.buf.view_of())?
+    sink.buf.clear()
+}
+
+struct StreamTree {
+    tree: Tree
+    sink: LayerSink
+}
+
+/// Write one member header and stream regular-file payloads in bounded chunks.
+fn emit_stream(mut st: StreamTree, source: str, dst: str, meta: std.sys.Stat, attrs: CopyMode)
+    needs { std.sys.Fs, LinuxAttrs, LinuxBuild } fails { oci.Invalid, std.sys.IoError }
+{
+    let leaf = std.path.file_name(dst) ?? fail oci.Invalid { why: "invalid destination" }
+    oci.check_name(leaf)?
+    st.tree.entries += 1
+    if st.tree.entries > st.tree.max_entries { fail oci.Invalid { why: "build tree exceeds entry limit" } }
+    let h = oci.Entry { path: dst.clone(), uid: attrs.owner.uid, gid: attrs.owner.gid,
+        mode: attrs.mode ?? (meta.mode & 4095).to_u32() }
+    match meta.kind {
+        .Dir => { h.kind = .Directory; h.path.push("/") },
+        .Symlink => { h.kind = .Symlink; h.link = std.sys.Fs.read_link(source)? },
+        .File => {
+            let key = Inode { dev: meta.dev, ino: meta.inode, uid: h.uid, gid: h.gid }
+            if meta.inode != 0 && st.tree.links.get_cloned(key) is .Some(first) {
+                h.kind = .Hardlink
+                h.link = first.clone()
+            } else {
+                if meta.len > st.tree.max_bytes - st.tree.bytes { fail oci.Invalid { why: "build tree exceeds size limit" } }
+                if meta.inode != 0 { st.tree.links.insert(key, dst.clone()) }
+                h.size = meta.len
+            }
+        },
+        .Other => fail oci.Invalid { why: "unsupported special file: $source" },
+    }
+    let meta_attrs = attributes(source, mut st.tree.names, mut st.tree.value)?
+    let header: Vec<u8> = []
+    oci.header(mut header, h, meta_attrs)?
+    sink_write(mut st.sink, header.view_of())?
+    if h.kind is .Regular {
+        let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let read: u64 = 0
+        while read < meta.len {
+            chunk.clear()
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 || n > meta.len - read { fail oci.Invalid { why: "source changed: $source" } }
+            sink_write(mut st.sink, chunk.view_of())?
+            read += n
+        }
+        chunk.clear()
+        if std.sys.Fs.read_some(fd, mut chunk)? != 0 { fail oci.Invalid { why: "source changed: $source" } }
+        st.tree.bytes += meta.len
+        let padn = (512 - meta.len % 512) % 512
+        if padn != 0 {
+            let zeros: [u8; 512] = [0; 512]
+            sink_write(mut st.sink, zeros[0..padn])?
+        }
+    }
+}
+
+fn add_stream(mut out: StreamTree, opts: oci.Options, src: str, dst: str, depth: u64)
+    needs { std.sys.Fs, LinuxAttrs, LinuxBuild } fails { std.sys.IoError, oci.Invalid }
+{
+    if depth > 256 { fail oci.Invalid { why: "tree too deep: $src" } }
+    let meta = std.sys.Fs.stat(src)?
+    if dst == "" && !(meta.kind is .Dir) { fail oci.Invalid { why: "only a directory can map to /" } }
+    if dst != "" {
+        let owner = oci.ownership(mut out.tree.paths, opts, dst)
+        let mode: Option<u32> = if depth == 0 && meta.kind is .Dir { .Some(493) } else { .None }
+        if meta.kind is .Dir { let _ = out.tree.paths.dirs.insert(dst.clone()) }
+        else { let _ = out.tree.paths.leaves.insert(dst.clone()) }
+        emit_stream(mut out, src, dst, meta, CopyMode { owner, mode })?
+    }
+    if meta.kind is .Dir {
+        for name in list_names(src)? {
+            oci.check_name(name)?
+            let path = if dst == "" { name.clone() } else { "$dst/$name" }
+            add_stream(mut out, opts, "$src/$name", path, depth + 1)?
+        }
+    }
+}
+
+fn emit_parents_stream(mut out: StreamTree, opts: oci.Options, dst: str, include_leaf: bool)
+    needs { LinuxBuild } fails { oci.Invalid, std.sys.IoError }
+{
+    let header: Vec<u8> = []
+    oci.parents(mut header, mut out.tree.paths, opts, dst, include_leaf)?
+    sink_write(mut out.sink, header.view_of())?
+}
+
+/// Pack directly into a layer file while hashing, bounding memory regardless
+/// of payload size. The caller owns and cleans up the destination file.
+fn pack_to_file(opts: oci.Options, path: str) -> LayerInfo
+    needs { std.sys.Fs, LinuxAttrs, LinuxBuild, std.os.Libc } fails { std.sys.IoError, oci.Invalid }
+{
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let raw = std.os.into_raw(move fd)
+    let out = StreamTree { tree: Tree {}, sink: new_sink(raw) }
+    try {
+        for pair in opts.copies {
+            emit_parents_stream(mut out, opts, pair.after, false)?
+            let src = std.sys.Fs.resolve(pair.before)?
+            add_stream(mut out, opts, src, pair.after, 0)?
+        }
+        emit_parents_stream(mut out, opts, oci.image_path(opts.cwd)?, true)?
+        if out.tree.paths.applied != opts.owners.len() { fail oci.Invalid { why: "owner override names an absent path" } }
+        let end: Vec<u8> = []
+        oci.finish_tar(mut end)
+        sink_write(mut out.sink, end.view_of())?
+        sink_flush(mut out.sink)?
+    } catch {
+        err => {
+            let _ = LinuxBuild.close(raw)
+            fail err
+        },
+    }
+    let _ = LinuxBuild.close(raw)
+    LayerInfo { id: std.enc.hex_32(out.sink.h.finish()), size: out.sink.size }
+}
+
+
+pub struct LayerStream {
+    out: StreamTree
+    dir: str
+    path: str
+}
+
+fn begin_layer(ws: Workspace) -> LayerStream needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir = temp_root(ws.temp)?
+    let path = "$dir/layer.tar"
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    LayerStream {
+        out: StreamTree { tree: Tree {}, sink: new_sink(std.os.into_raw(move fd)) },
+        dir,
+        path,
+    }
+}
+
+fn abort_layer(mut ls: LayerStream) needs { std.sys.Fs, LinuxBuild } {
+    if ls.out.sink.raw >= 0 {
+        let raw = ls.out.sink.raw
+        ls.out.sink.raw = -1
+        let _ = LinuxBuild.close(raw)
+    }
+    let _ = try std.sys.Fs.remove_tree(ls.dir)
+}
+
+fn commit_layer(ws: Workspace, mut ls: LayerStream) -> Blob needs { std.sys.Fs, LinuxBuild } fails { std.sys.IoError } {
+    let end: Vec<u8> = []
+    try {
+        oci.finish_tar(mut end)
+        sink_write(mut ls.out.sink, end.view_of())?
+        sink_flush(mut ls.out.sink)?
+    } catch {
+        err => {
+            if ls.out.sink.raw >= 0 {
+                let raw = ls.out.sink.raw
+                ls.out.sink.raw = -1
+                let _ = LinuxBuild.close(raw)
+            }
+            let _ = try std.sys.Fs.remove_tree(ls.dir)
+            fail err
+        },
+    }
+    let raw = ls.out.sink.raw
+    ls.out.sink.raw = -1
+    let _ = LinuxBuild.close(raw)
+    let id = std.enc.hex_32(ls.out.sink.h.finish())
+    let size = ls.out.sink.size
+    let dst = blob_path(ws.cache, id)
+    if !std.sys.Fs.exists(dst)? {
+        std.sys.Fs.rename(ls.path, dst)?
+    }
+    let _ = try std.sys.Fs.remove_tree(ls.dir)
+    Blob { id: id.clone(), size, media: TAR_TYPE, diff: id }
+}

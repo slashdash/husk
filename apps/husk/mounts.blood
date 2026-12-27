@@ -1,0 +1,269 @@
+namespace husk
+
+fn validate_mount_target(raw: str) -> str fails { runtime.Invalid } {
+    let text = raw.trim()
+    if text == "" || !text.starts_with("/") {
+        fail runtime.Invalid { why: "mount target must be an absolute path: $raw" }
+    }
+    let parts: Vec<str> = []
+    for part in text.split("/") {
+        if part == "" { continue }
+        if part == "." || part == ".." {
+            fail runtime.Invalid { why: "invalid mount target: $raw" }
+        }
+        parts.push(part.clone())
+    }
+    if parts.len() == 0 { fail runtime.Invalid { why: "mount target cannot be /" } }
+    let path = "/${std.text.join(parts, "/")}"
+    if path == "/proc" || path.starts_with("/proc/") ||
+        path == "/sys" || path.starts_with("/sys/") ||
+        path == "/dev" || path.starts_with("/dev/") {
+        fail runtime.Invalid { why: "mount target is inside a reserved filesystem: $path" }
+    }
+    path
+}
+
+pub fn validate_volume_name(name: str) fails { runtime.Invalid } {
+    validate_short_name("volume", name)?
+}
+
+pub fn volumes_root(home: str) -> str {
+    "$home/volumes"
+}
+
+pub fn volume_path(home: str, name: str) -> str {
+    "$home/volumes/$name"
+}
+
+pub fn list_volumes(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let root = volumes_root(home)
+    if !(std.sys.Fs.exists(root) ?? false) { return out }
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) { return out }
+    for entry in std.sys.Fs.list(root)? {
+        let dir = "$root/${entry.name}"
+        if std.sys.Fs.stat(dir)?.kind is .Dir { out.push(entry.name.clone()) }
+    }
+    out
+}
+
+pub fn generate_volume_name(home: str) -> str needs { std.sys.Fs } fails { runtime.Invalid } {
+    let root = volumes_root(home)
+    generate_unique_name("$root/v", "", "a volume name")?
+}
+
+pub fn volume_json(home: str, name: str) -> str {
+    "{\"CreatedAt\":\"1970-01-01T00:00:00Z\",\"Driver\":\"local\",\"Labels\":{},\"Mountpoint\":${std.json.encode(volume_path(home, name))},\"Name\":${std.json.encode(name)},\"Options\":{},\"Scope\":\"local\"}"
+}
+
+fn set_path_mode(path: str, mode: u32) -> bool needs { runtime.Linux } {
+    try {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path)?
+            let _ = runtime.Linux.chmod_path(cpath, mode)?
+            true
+        }
+    } catch {
+        std.os.Errno { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+fn set_path_owner(path: str, uid: u32, gid: u32) -> bool needs { runtime.Linux } {
+    try {
+        provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path)?
+            let _ = runtime.Linux.chown_path(cpath, uid, gid)?
+            true
+        }
+    } catch {
+        std.os.Errno { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Ensure a named volume directory exists. Rootless volumes are made world-writable
+/// inside the host user's private data dir because unprivileged users cannot chown
+/// to their subordinate UID range; rootful new volumes are owned by the container
+/// user when it is non-root.
+pub fn ensure_volume(home: str, name: str, root: bool, uid: u32, gid: u32)
+    needs { std.sys.Fs, runtime.Linux }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    validate_volume_name(name)?
+    std.sys.Fs.make_dir_all(volumes_root(home))?
+    let path = volume_path(home, name)
+    if std.sys.Fs.exists(path)? {
+        if !(std.sys.Fs.stat(path)?.kind is .Dir) {
+            fail runtime.Invalid { why: "volume path is not a directory: $name" }
+        }
+    } else {
+        std.sys.Fs.create_dir_mode(path, 493)?
+        if root && (uid != 0 || gid != 0) && !set_path_owner(path, uid, gid) {
+            fail runtime.Invalid { why: "cannot set ownership on volume: $name" }
+        }
+    }
+    if !root && !set_path_mode(path, 511) {
+        fail runtime.Invalid { why: "cannot set permissions on volume: $name" }
+    }
+}
+
+pub fn remove_volume(home: str, name: str, force: bool)
+    needs { std.sys.Fs }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    validate_volume_name(name)?
+    let path = volume_path(home, name)
+    if !(std.sys.Fs.exists(path)?) { fail runtime.Invalid { why: "no such volume: $name" } }
+    if !force {
+        for cname in list_containers(home)? {
+            let config = read_config(container_path(home, cname)) ?? continue
+            for m in config.mounts {
+                if m.kind == "volume" && m.name == name {
+                    fail runtime.Invalid { why: "volume is in use: $name" }
+                }
+            }
+        }
+    }
+    std.sys.Fs.remove_tree(path)?
+}
+
+fn parse_mount_bool(value: str) -> bool fails { runtime.Invalid } {
+    let v = std.text.ascii_lower_str(value.trim())
+    if v == "true" || v == "1" || v == "yes" || v == "on" { return true }
+    if v == "false" || v == "0" || v == "no" || v == "off" { return false }
+    fail runtime.Invalid { why: "invalid boolean mount option: $value" }
+}
+
+pub fn parse_volume_spec(spec: str) -> MountSpec fails { runtime.Invalid } {
+    let text = spec.trim()
+    if text == "" { fail runtime.Invalid { why: "empty volume mount" } }
+    let parts = text.split(":")
+    if !text.starts_with("/") && (parts.len() < 2 || parts.len() > 3) {
+        fail runtime.Invalid { why: "expected SOURCE:TARGET[:ro] for -v: $spec" }
+    }
+    if parts.len() == 1 && text.starts_with("/") {
+        let target = validate_mount_target(text)?
+        return MountSpec { kind: "volume", name: "", source: "", target, read_only: false, anonymous: true }
+    }
+    if parts.len() < 2 || parts.len() > 3 {
+        fail runtime.Invalid { why: "expected SOURCE:TARGET[:ro] for -v: $spec" }
+    }
+    let source = parts[0]
+    if source == "" { fail runtime.Invalid { why: "mount source is required: $spec" } }
+    let target = validate_mount_target(parts[1])?
+    let read_only = false
+    if parts.len() == 3 {
+        for option in parts[2].split(",") {
+            let opt = std.text.ascii_lower_str(option.trim())
+            if opt == "" { continue }
+            if opt == "ro" { read_only = true }
+            else if opt == "rw" { read_only = false }
+            else { fail runtime.Invalid { why: "unsupported mount option: $option" } }
+        }
+    }
+    if source.starts_with(".") || source.contains("/") {
+        return MountSpec { kind: "bind", name: "", source: source.clone(), target, read_only }
+    }
+    validate_volume_name(source)?
+    MountSpec { kind: "volume", name: source.clone(), source: source.clone(), target, read_only }
+}
+
+pub fn parse_mount_spec(spec: str) -> MountSpec fails { runtime.Invalid } {
+    let kind = ""
+    let source = ""
+    let target = ""
+    let read_only = false
+    for item in spec.split(",") {
+        let token = item.trim()
+        if token == "" { continue }
+        if token.contains("=") {
+            let pair = token.split_once("=") ?? fail runtime.Invalid { why: "invalid --mount option: $token" }
+            let key = std.text.ascii_lower_str(pair.before.trim())
+            let value = pair.after.trim()
+            if key == "type" { kind = std.text.ascii_lower_str(value) }
+            else if key == "source" || key == "src" { source = value.clone() }
+            else if key == "target" || key == "destination" || key == "dst" { target = value.clone() }
+            else if key == "readonly" || key == "read_only" || key == "ro" { read_only = parse_mount_bool(value)? }
+            else if key == "rw" { read_only = !parse_mount_bool(value)? }
+            else { fail runtime.Invalid { why: "unsupported --mount option: ${pair.before}" } }
+        } else {
+            let key = std.text.ascii_lower_str(token)
+            if key == "readonly" || key == "read_only" || key == "ro" { read_only = true }
+            else if key == "rw" { read_only = false }
+            else { fail runtime.Invalid { why: "unsupported --mount option: $token" } }
+        }
+    }
+    if kind == "" { fail runtime.Invalid { why: "type is required in --mount: $spec" } }
+    if kind != "bind" && kind != "volume" {
+        fail runtime.Invalid { why: "unsupported mount type: $kind" }
+    }
+    if source == "" { fail runtime.Invalid { why: "source is required in --mount: $spec" } }
+    if target == "" { fail runtime.Invalid { why: "target is required in --mount: $spec" } }
+    let normalized = validate_mount_target(target)?
+    if kind == "volume" {
+        validate_volume_name(source)?
+        return MountSpec { kind: "volume", name: source.clone(), source: source.clone(), target: normalized, read_only }
+    }
+    MountSpec { kind: "bind", name: "", source: source.clone(), target: normalized, read_only }
+}
+
+pub fn parse_mounts(volume_specs: Vec<str>, mount_specs: Vec<str>) -> Vec<MountSpec> fails { runtime.Invalid } {
+    let out: Vec<MountSpec> = []
+    let seen: Set<str> = Set.new()
+    for spec in volume_specs {
+        let m = parse_volume_spec(spec)?
+        if !seen.insert(m.target.clone()) {
+            fail runtime.Invalid { why: "duplicate mount target: ${m.target}" }
+        }
+        out.push(m)
+    }
+    for spec in mount_specs {
+        let m = parse_mount_spec(spec)?
+        if !seen.insert(m.target.clone()) {
+            fail runtime.Invalid { why: "duplicate mount target: ${m.target}" }
+        }
+        out.push(m)
+    }
+    out
+}
+
+pub fn materialize_mounts(home: str, specs: Vec<MountSpec>, root: bool, uid: u32, gid: u32) -> Vec<MountSpec>
+    needs { std.sys.Fs, runtime.Linux }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let out: Vec<MountSpec> = []
+    for spec in specs {
+        if spec.kind == "volume" {
+            let name = spec.name.clone()
+            let anonymous = spec.anonymous || name == ""
+            if name == "" { name = generate_volume_name(home)? }
+            ensure_volume(home, name, root, uid, gid)?
+            out.push(MountSpec {
+                kind: "volume",
+                name: name.clone(),
+                source: volume_path(home, name),
+                target: spec.target.clone(),
+                read_only: spec.read_only,
+                anonymous,
+            })
+        } else {
+            let resolved = std.sys.Fs.resolve(spec.source)?
+            if !(std.sys.Fs.exists(resolved)?) {
+                std.sys.Fs.make_dir_all(resolved)?
+            }
+            let kind = std.sys.Fs.stat(resolved)?.kind
+            if !(kind is .Dir) && !(kind is .File) {
+                fail runtime.Invalid { why: "unsupported bind mount source: ${spec.source}" }
+            }
+            out.push(MountSpec {
+                kind: "bind",
+                name: "",
+                source: resolved,
+                target: spec.target.clone(),
+                read_only: spec.read_only,
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,97 @@
+namespace runtime
+
+@derive(Copy)
+struct SubRange {
+    start: u32,
+    count: u32,
+}
+
+/// Rootless ID mapping details for the current host user.
+/// Container uid 0 always maps to the host user; ids 1..uid_count map to the
+/// subordinate range from /etc/subuid when newuidmap/newgidmap are available.
+pub struct IdMap {
+    pub uid_start: u32 = 0,
+    pub uid_count: u32 = 0,
+    pub gid_start: u32 = 0,
+    pub gid_count: u32 = 0,
+    pub uid_helper: str = "",
+    pub gid_helper: str = "",
+    pub use_helper: bool = false,
+}
+
+fn passwd_name(uid: u32) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/etc/passwd") ?? return ""
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed == "" || trimmed.starts_with("#") { continue }
+        let cols = trimmed.split(":")
+        if cols.len() < 3 { continue }
+        let id = std.text.parse_u64(cols[2]) ?? continue
+        if id == uid.to_u64() { return cols[0].clone() }
+    }
+    ""
+}
+
+fn sub_range(file: str, name: str, uid_text: str) -> Option<SubRange> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? return .None
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed == "" || trimmed.starts_with("#") { continue }
+        let cols = trimmed.split(":")
+        if cols.len() < 3 { continue }
+        if cols[0] != name && cols[0] != uid_text { continue }
+        let start = std.text.parse_u64(cols[1]) ?? continue
+        let raw_count = std.text.parse_u64(cols[2]) ?? continue
+        if raw_count == 0 || start > 4294967294 { continue }
+        let count = if raw_count > 65536 { 65536 } else { raw_count }
+        if start + count > 4294967295 { continue }
+        return .Some(SubRange { start: start.to_u32(), count: count.to_u32() })
+    }
+    .None
+}
+
+fn find_helper(name: str) -> str needs { std.sys.Fs } {
+    let dirs: Vec<str> = ["/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/"]
+    for dir in dirs {
+        let path = "$dir$name"
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    ""
+}
+
+/// Inspect the host user's subordinate ID configuration and helper tools.
+pub fn id_map() -> IdMap needs { std.sys.Fs, Linux } {
+    let map = IdMap {}
+    let host_uid = Linux.uid()
+    if host_uid == 0 { return map }
+    let uid_text = "$host_uid"
+    let name = passwd_name(host_uid)
+    let key = if name != "" { name.clone() } else { uid_text.clone() }
+    if sub_range("/etc/subuid", key, uid_text) is .Some(r) {
+        map.uid_start = r.start
+        map.uid_count = r.count
+    }
+    if sub_range("/etc/subgid", key, uid_text) is .Some(r) {
+        map.gid_start = r.start
+        map.gid_count = r.count
+    }
+    map.uid_helper = find_helper("newuidmap")
+    map.gid_helper = find_helper("newgidmap")
+    map.use_helper = map.uid_count > 0 && map.gid_count > 0 &&
+        map.uid_helper != "" && map.gid_helper != ""
+    map
+}
+
+/// Check that the image's user ids can be represented in the chosen namespace
+/// mapping. Rootful can represent any id; rootless can represent 0 and, when
+/// newuidmap/newgidmap work, ids in the configured subordinate ranges.
+pub fn check_mapped_ids(ids: UserIds, rootless: bool, map: IdMap) fails { Invalid } {
+    if !rootless { return }
+    let uid_ok = ids.uid == 0 || (map.use_helper && ids.uid >= 1 && ids.uid <= map.uid_count)
+    let gid_ok = ids.gid == 0 || (map.use_helper && ids.gid >= 1 && ids.gid <= map.gid_count)
+    if uid_ok && gid_ok { return }
+    if !map.use_helper {
+        fail Invalid { why: "container user ${ids.uid}:${ids.gid} cannot be mapped rootlessly: install the uidmap package (newuidmap/newgidmap) and configure /etc/subuid and /etc/subgid for this user" }
+    }
+    fail Invalid { why: "container user ${ids.uid}:${ids.gid} is outside the subordinate ID ranges configured in /etc/subuid and /etc/subgid" }
+}

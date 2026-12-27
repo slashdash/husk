@@ -1,0 +1,650 @@
+namespace runtime
+
+// Persistent rootless hub: owns one user namespace and one L2 network namespace
+// so containers on rootless custom networks can attach veths to shared bridges.
+// Container launchers are forked by the hub, inherit the hub user namespace,
+// and create their own mount/UTS/IPC/PID/net namespaces per container.
+
+@derive(std.Json)
+pub struct HubRequest {
+    pub spec: Launch
+    pub stdio_pid: i32 = 0
+}
+
+/// Network attach/detach request handled by the hub inside its own
+/// user+network namespace. Attach carries a target network-namespace fd via
+/// SCM_RIGHTS; detach only needs the hub-side veth name.
+@derive(std.Json)
+pub struct HubNetOp {
+    pub op: str = ""
+    pub iface: str = ""
+    pub veth_host: str = ""
+    pub bridge: str = ""
+    pub gateway6: str = ""
+    pub ip: str = ""
+    pub prefix: u8 = 16
+    pub ip6: str = ""
+    pub ip6_prefix: u8 = 64
+}
+
+@derive(Copy)
+struct HubChild {
+    pid: i32 = 0,
+    conn: i32 = -1,
+}
+
+pub fn hub_socket_path(home: str) -> str {
+    "$home/rootless-hub.sock"
+}
+
+fn hub_pid_path(home: str) -> str {
+    "$home/rootless-hub.pid"
+}
+
+fn hub_log_path(home: str) -> str {
+    "$home/rootless-hub.log"
+}
+
+fn hub_remove(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if path.ends_with(".pid") { remove_process_files(path) }
+}
+
+fn hub_unix_addr(path: str) -> SockAddrUn {
+    let addr = SockAddrUn { family: 1, path: [0; 108] }
+    for i in 0..path.len() { addr.path[i] = path.byte(i) }
+    addr
+}
+
+fn hub_connect_fd(path: str) -> i32 needs { Linux } {
+    if path.len() > 107 { return -1 }
+    let fd = try { Linux.socket(1, 1 | SOCK_CLOEXEC, 0)? } catch { std.os.Errno { .. } => return -1 }
+    let addr = hub_unix_addr(path)
+    let ok = try { Linux.connect_un(fd, addr, (2 + path.len() + 1).to_u32())?; true } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        let _ = Linux.close(fd)
+        return -1
+    }
+    fd
+}
+
+fn hub_write_line(fd: i32, text: str) -> bool needs { Linux } {
+    let line = "$text\n"
+    write_all_fd(fd, line)
+}
+
+fn hub_read_line(fd: i32, max: u64) -> Option<str> needs { Linux } {
+    let raw: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let n = try { Linux.read(fd, mut buf)? } catch {
+            std.os.Errno { .. } => return .None,
+        }
+        if n <= 0 { return .None }
+        let count = if n > 4096 { 4096u64 } else { n.to_u64() }
+        raw.push_bytes(buf[0..count])
+        if raw.len() > max { return .None }
+        let newline: i64 = -1
+        for i in 0..raw.len() {
+            if raw[i] == '\n' { newline = i.to_i64(); break }
+        }
+        if newline >= 0 {
+            let end = newline.to_u64()
+            let text = try { std.text.from_utf8_slice(raw.view_of()[0..end])? } catch {
+                std.Malformed { .. } => return .None,
+            }
+            return .Some(text)
+        }
+    }
+}
+
+fn hub_read_pidfile(path: str) -> Option<ProcessId> needs { std.sys.Fs } {
+    read_process_file(path)
+}
+
+fn hub_redirect_output(home: str) needs { Linux, std.os.Libc } {
+    let log = try { open_append(hub_log_path(home))? } catch {
+        std.os.Errno { .. } => -1,
+    }
+    if log >= 0 {
+        let _ = Linux.dup2(log, 1) ?? 0
+        let _ = Linux.dup2(log, 2) ?? 0
+        if log > 2 { let _ = Linux.close(log) }
+    }
+    let zero = try {
+        let f = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+        std.os.into_raw(move f)
+    } catch {
+        std.os.Errno { .. } => -1,
+    }
+    if zero >= 0 {
+        let _ = Linux.dup2(zero, 0) ?? 0
+        if zero > 2 { let _ = Linux.close(zero) }
+    }
+}
+
+const SCM_MAX_FDS: u64 = 16
+
+fn hub_free(ptr: u64) needs { Linux } {
+    if ptr != 0 { Linux.free(ptr) }
+}
+
+fn hub_scm_ctrl(fds: Vec<i32>, ctrl_space: u64) -> Vec<u8> {
+    let cmsg_len = 16 + 4 * fds.len()
+    let out: Vec<u8> = Vec.filled(ctrl_space, 0u8)
+    out[0] = (cmsg_len & 255).to_u8()
+    out[1] = ((cmsg_len >> 8) & 255).to_u8()
+    out[2] = ((cmsg_len >> 16) & 255).to_u8()
+    out[3] = ((cmsg_len >> 24) & 255).to_u8()
+    out[8] = 1
+    out[12] = 1
+    for i in 0..fds.len() {
+        let value = fds[i].to_u32()
+        let at = 16 + 4 * i
+        out[at] = (value & 255).to_u8()
+        out[at + 1] = ((value >> 8) & 255).to_u8()
+        out[at + 2] = ((value >> 16) & 255).to_u8()
+        out[at + 3] = ((value >> 24) & 255).to_u8()
+    }
+    out
+}
+
+fn hub_read_u32(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32() | (buf[at + 1].to_u32() << 8) | (buf[at + 2].to_u32() << 16) | (buf[at + 3].to_u32() << 24)
+}
+
+
+/// Send the launch request line and stdio descriptors together via SCM_RIGHTS.
+fn hub_send_launch(fd: i32, request: str, fds: Vec<i32>) -> bool needs { Linux } {
+    if fds.len() == 0 || fds.len() > SCM_MAX_FDS { return false }
+    let line = "$request\n"
+    let data_len = line.len()
+    let cmsg_len = 16 + 4 * fds.len()
+    let ctrl_space = ((cmsg_len + 7) / 8) * 8
+    let data_buf = Linux.malloc(data_len)
+    let iov_buf = Linux.malloc(16)
+    let ctrl_buf = Linux.malloc(ctrl_space)
+    if data_buf == 0 || iov_buf == 0 || ctrl_buf == 0 {
+        hub_free(data_buf); hub_free(iov_buf); hub_free(ctrl_buf)
+        return false
+    }
+    let line_bytes = line.into_bytes()
+    let _ = Linux.memcpy(data_buf, line_bytes.view_of())
+    let iov_bytes: Vec<u8> = []
+    iov_bytes.push_u64_le(data_buf)
+    iov_bytes.push_u64_le(data_len)
+    let _ = Linux.memcpy(iov_buf, iov_bytes.view_of())
+    let ctrl = hub_scm_ctrl(fds, ctrl_space)
+    let _ = Linux.memcpy(ctrl_buf, ctrl.view_of())
+    let msg = MsgHdr { iov: iov_buf, iovlen: 1, control: ctrl_buf, controllen: ctrl_space }
+    let ok = try {
+        let sent = Linux.sendmsg(fd, msg, 0)?
+        sent == data_len.to_i64()
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    hub_free(data_buf); hub_free(iov_buf); hub_free(ctrl_buf)
+    ok
+}
+
+/// Receive one newline-terminated launch request plus SCM_RIGHTS descriptors.
+fn hub_recv_launch(fd: i32) -> (Option<str>, Vec<i32>) needs { Linux } {
+    let raw: Vec<u8> = []
+    let fds: Vec<i32> = []
+    let ctrl_space: u64 = 16 + 4 * SCM_MAX_FDS
+    let data_buf = Linux.malloc(4096)
+    let iov_buf = Linux.malloc(16)
+    let ctrl_buf = Linux.malloc(ctrl_space)
+    if data_buf == 0 || iov_buf == 0 || ctrl_buf == 0 {
+        hub_free(data_buf); hub_free(iov_buf); hub_free(ctrl_buf)
+        return (Option.None, fds)
+    }
+    let found: Option<str> = Option.None
+    let limit: u64 = 1_048_576
+    loop {
+        let zeros: Vec<u8> = Vec.filled(ctrl_space, 0u8)
+        let _ = Linux.memcpy(ctrl_buf, zeros.view_of())
+        let iov_bytes: Vec<u8> = []
+        iov_bytes.push_u64_le(data_buf)
+        iov_bytes.push_u64_le(4096)
+        let _ = Linux.memcpy(iov_buf, iov_bytes.view_of())
+        let msg = MsgHdr { iov: iov_buf, iovlen: 1, control: ctrl_buf, controllen: ctrl_space }
+        let got = try { Linux.recvmsg(fd, mut msg, 0)? } catch { std.os.Errno { .. } => -1 }
+        if got <= 0 { break }
+        let n = got.to_u64()
+        let piece: Vec<u8> = Vec.filled(n, 0u8)
+        let dst: [u8] = piece.view_of_mut()
+        let _ = Linux.memcpy_raw(mut dst, data_buf, n)
+        raw.push_bytes(piece.view_of())
+        let ctrl_raw: Vec<u8> = Vec.filled(ctrl_space, 0u8)
+        let cdst: [u8] = ctrl_raw.view_of_mut()
+        let _ = Linux.memcpy_raw(mut cdst, ctrl_buf, ctrl_space)
+        {
+            let view = ctrl_raw.view_of()
+            if view.len() >= 20 {
+                let cmsg_len = hub_read_u32(view, 0).to_u64() | (hub_read_u32(view, 4).to_u64() << 32)
+                let level = hub_read_u32(view, 8)
+                let kind = hub_read_u32(view, 12)
+                if cmsg_len >= 20 && level == 1 && kind == 1 {
+                    let count = (cmsg_len - 16) / 4
+                    for i in 0..count {
+                        let value = hub_read_u32(view, 16 + 4 * i)
+                        if value != 0 && value < 2147483648 { fds.push(value.to_i32()) }
+                    }
+                }
+            }
+        }
+        let newline: i64 = -1
+        for i in 0..raw.len() {
+            if raw[i] == '\n' { newline = i.to_i64(); break }
+        }
+        if newline >= 0 {
+            let text = std.text.from_utf8_slice(raw.view_of()[0..newline.to_u64()]) ?? ""
+            found = Option.Some(text)
+            break
+        }
+        if raw.len() > limit { break }
+    }
+    hub_free(data_buf); hub_free(iov_buf); hub_free(ctrl_buf)
+    (found, fds)
+}
+
+fn hub_adopt_received_stdio(fds: Vec<i32>) needs { Linux } {
+    if fds.len() >= 3 {
+        for i in 0..3u64 {
+            let _ = Linux.dup2(fds[i], i.to_i32()) ?? 0
+        }
+    }
+    for fd in fds {
+        if fd > 2 { let _ = Linux.close(fd) }
+    }
+}
+
+fn hub_close_received_fds(fds: Vec<i32>) needs { Linux } {
+    for fd in fds {
+        if fd > 2 { let _ = Linux.close(fd) }
+    }
+}
+
+fn hub_ensure_bridge(name: str, gateway6: str) needs { Linux } fails { Invalid } {
+    if name == "" { return }
+    if !link_exists(name) {
+        create_bridge(name)?
+    }
+    if gateway6 != "" { add_addr6(name, gateway6, 64)? }
+    set_link_up(name)?
+}
+
+fn hub_spawn_child(req: HubRequest, listen_fd: i32, client_fd: i32, children: Vec<HubChild>, stdio_fds: Vec<i32>) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+{
+    if req.spec.shared_network {
+        hub_ensure_bridge(req.spec.bridge, req.spec.gateway6) catch {
+            Invalid { why } => {
+                hub_write_line(client_fd, "error $why")
+                let _ = Linux.close(client_fd)
+                return -1
+            },
+        }
+    }
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { code } => {
+            hub_write_line(client_fd, "error cannot fork container launcher: errno $code")
+            let _ = Linux.close(client_fd)
+            return -1
+        },
+    }
+    if pid == 0 {
+        let _ = Linux.close(listen_fd)
+        let _ = Linux.close(client_fd)
+        for child in children {
+            if child.conn >= 0 { let _ = Linux.close(child.conn) }
+        }
+        hub_adopt_received_stdio(stdio_fds)
+        Linux.quit(child_exit_code(-1, req.spec, true, true))
+        return 126
+    }
+    hub_close_received_fds(stdio_fds)
+    let waited: u64 = 0
+    let started = req.spec.pid_file == ""
+    let error = ""
+    loop {
+        if !started && (std.sys.Fs.exists(req.spec.pid_file) ?? false) {
+            started = true
+            break
+        }
+        if try_wait_process(pid) is .Some(code) {
+            error = "container launcher exited with status $code"
+            break
+        }
+        if waited >= 5_000_000 {
+            error = "container launcher timed out"
+            break
+        }
+        let _ = std.sys.SleepSys.usleep(2000)
+        waited += 2000
+    }
+    if !started {
+        if try_wait_process(pid) is .None {
+            let _ = signal_process(pid, 9)
+            let _ = try_wait_process(pid)
+        }
+        hub_write_line(client_fd, "error $error")
+        let _ = Linux.close(client_fd)
+        return -1
+    }
+    if !hub_write_line(client_fd, "ok") {
+        let _ = Linux.close(client_fd)
+        return pid
+    }
+    pid
+}
+
+fn hub_reap_children(children: Vec<HubChild>) -> Vec<HubChild> needs { Linux } {
+    let alive: Vec<HubChild> = []
+    for child in children {
+        if try_wait_process(child.pid) is .Some(code) {
+            let _ = hub_write_line(child.conn, "exit $code")
+            let _ = Linux.close(child.conn)
+        } else {
+            alive.push(HubChild { pid: child.pid, conn: child.conn })
+        }
+    }
+    alive
+}
+
+fn hub_handle_net_op(conn: i32, text: str, fds: Vec<i32>) needs { Linux, std.os.Libc } {
+    let req = std.json.decode<HubNetOp>(text) ?? {
+        hub_close_received_fds(fds)
+        let _ = hub_write_line(conn, "error invalid rootless hub network request")
+        let _ = Linux.close(conn)
+        return
+    }
+    let err = ""
+    if req.op == "attach" {
+        if fds.len() < 1 {
+            err = "missing network namespace descriptor"
+        } else {
+            let ok = try {
+                hub_ensure_bridge(req.bridge, req.gateway6)?
+                attach_netns_link(req.veth_host, req.iface, req.bridge, fds[0], req.ip, req.prefix, req.ip6, req.ip6_prefix)?
+                true
+            } catch { Invalid { why } => { err = why.clone(); false } }
+            let _ = ok
+        }
+    } else if req.op == "detach" {
+        if !detach_netns_link(req.veth_host) { err = "failed to detach ${req.veth_host}" }
+    } else {
+        err = "unsupported rootless hub network operation: ${req.op}"
+    }
+    hub_close_received_fds(fds)
+    if err == "" {
+        let _ = hub_write_line(conn, "ok")
+    } else {
+        let _ = hub_write_line(conn, "error $err")
+    }
+    let _ = Linux.close(conn)
+}
+
+fn hub_serve(home: str) needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys } {
+    let sock_path = hub_socket_path(home)
+    if sock_path.len() > 107 {
+        std.sys.Stdio.eprintln("rootless hub socket path too long: $sock_path")
+        return
+    }
+    hub_remove(sock_path)
+    let listen_fd = try { Linux.socket(1, 1 | SOCK_CLOEXEC, 0)? } catch { std.os.Errno { .. } => return }
+    let addr = hub_unix_addr(sock_path)
+    let bound = try {
+        Linux.bind_un(listen_fd, addr, (2 + sock_path.len() + 1).to_u32())?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !bound {
+        let _ = Linux.close(listen_fd)
+        return
+    }
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(sock_path) ?? return
+        let _ = Linux.chmod_path(cpath, 384) ?? 0
+    }
+    let listening = try { Linux.listen(listen_fd, 16)?; true } catch { std.os.Errno { .. } => false }
+    if !listening {
+        let _ = Linux.close(listen_fd)
+        hub_remove(sock_path)
+        return
+    }
+    let _ = try {
+        write_process_file(hub_pid_path(home), Linux.pid())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Stdio.eprintln("husk rootless hub pid ${Linux.pid()} listening on $sock_path")
+    let children: Vec<HubChild> = []
+    // (network operations run synchronously on the hub main loop)
+    let idle: u64 = 0
+    let running = true
+    while running {
+        let fds: [PollFd; 1] = [PollFd { fd: listen_fd, events: 1, revents: 0 }]
+        let ready = Linux.poll(mut fds, 1, 20) ?? 0
+        if ready > 0 && (fds[0].revents & 1) != 0 {
+            let peer = SockAddrUn { family: 1, path: [0; 108] }
+            let peer_len: u32 = 110
+            let accepted = try { Linux.accept4(listen_fd, mut peer, mut peer_len, SOCK_CLOEXEC)? } catch {
+                std.os.Errno { .. } => -1,
+            }
+            if accepted >= 0 {
+                let (line, stdio_fds) = hub_recv_launch(accepted)
+                if line is .Some(text) {
+                    let parsed = std.json.decode<std.json.Value>(text) ?? .Null
+                    let op = match parsed.get("op") ?? .Null {
+                        .Str { value } => value.clone(),
+                        _ => "",
+                    }
+                    if op != "" {
+                        hub_handle_net_op(accepted, text, stdio_fds)
+                        continue
+                    }
+                    let decoded = std.json.decode<HubRequest>(text) ?? {
+                        hub_close_received_fds(stdio_fds)
+                        let _ = hub_write_line(accepted, "error invalid rootless hub request");
+                        let _ = Linux.close(accepted);
+                        continue
+                    }
+                    let child_pid = hub_spawn_child(decoded, listen_fd, accepted, children, stdio_fds)
+                    if child_pid > 0 {
+                        children.push(HubChild { pid: child_pid, conn: accepted })
+                    }
+                } else {
+                    hub_close_received_fds(stdio_fds)
+                    let _ = Linux.close(accepted)
+                }
+            }
+        }
+        children = hub_reap_children(children)
+        if children.len() == 0 {
+            idle += 1
+            if idle >= 50 {
+                running = false
+            }
+        } else {
+            idle = 0
+        }
+    }
+    for child in children { let _ = Linux.close(child.conn) }
+    let _ = Linux.close(listen_fd)
+    hub_remove(sock_path)
+    hub_remove(hub_pid_path(home))
+}
+
+/// Ensure the persistent rootless hub is running and return its socket path.
+pub fn hub_ensure(home: str) -> str
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+    fails { Invalid }
+{
+    let sock_path = hub_socket_path(home)
+    let probe = hub_connect_fd(sock_path)
+    if probe >= 0 {
+        let _ = Linux.close(probe)
+        return sock_path
+    }
+    if std.sys.Fs.exists(sock_path) ?? false {
+        hub_remove(sock_path)
+    }
+    let old = hub_read_pidfile(hub_pid_path(home))
+    if old is .Some(old_hub) && process_alive_id(old_hub) {
+        // Give a shutting-down hub a moment to release the socket.
+        let waited: u64 = 0
+        while waited < 500_000 {
+            let _ = std.sys.SleepSys.usleep(10_000)
+            waited += 10_000
+            let retry = hub_connect_fd(sock_path)
+            if retry >= 0 {
+                let _ = Linux.close(retry)
+                return sock_path
+            }
+        }
+        let _ = signal_process_id(old_hub, 9)
+    }
+    hub_remove(hub_pid_path(home))
+    let host_uid = Linux.uid()
+    let host_gid = Linux.gid()
+    let mapping = id_map()
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Linux.pair(1, 0x80001, 0, mut fds) ?? fail Invalid { why: "cannot create rootless hub socketpair" }
+    let pid = Linux.fork() ?? fail Invalid { why: "cannot fork rootless hub" }
+    if pid == 0 {
+        let _ = Linux.close(fds.read)
+        let _ = Linux.setsid() ?? 0
+        hub_redirect_output(home)
+        let code: i32 = try {
+            let _ = Linux.unshare(0x10000000)?
+            notify(fds.write)?
+            wait_ready(fds.write)?
+            let _ = Linux.close(fds.write)
+            let _ = Linux.unshare(0x40000000)?
+            loopback()?
+            hub_serve(home)
+            0i32
+        } catch {
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("husk rootless hub setup failed: errno $code")
+                126i32
+            },
+        }
+        Linux.quit(code)
+        return sock_path
+    }
+    let _ = Linux.close(fds.write)
+    let _ = try { configure_child(pid, fds.read, host_uid, host_gid, mapping)? } catch {
+        std.os.Errno { code } => {
+            let _ = try_wait_process(pid)
+            fail Invalid { why: "rootless hub user namespace setup failed: errno $code" }
+        },
+    }
+    let waited: u64 = 0
+    loop {
+        let fd = hub_connect_fd(sock_path)
+        if fd >= 0 {
+            let _ = Linux.close(fd)
+            return sock_path
+        }
+        if try_wait_process(pid) is .Some(code) {
+            fail Invalid { why: "rootless hub exited during startup: status $code" }
+        }
+        if waited >= 3_000_000 {
+            let _ = signal_process(pid, 9)
+            let _ = try_wait_process(pid)
+            fail Invalid { why: "rootless hub did not start" }
+        }
+        let _ = std.sys.SleepSys.usleep(5000)
+        waited += 5000
+    }
+    sock_path
+}
+
+/// Ask the rootless hub to launch a container launcher. Returns a connected fd
+/// that reports the final exit status via [[hub_wait]].
+pub fn hub_spawn(home: str, move spec: Launch, stdio_pid: i32) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+    fails { Invalid }
+{
+    let sock_path = hub_ensure(home)?
+    let fd = hub_connect_fd(sock_path)
+    if fd < 0 { fail Invalid { why: "cannot connect to rootless hub: $sock_path" } }
+    let request = std.json.encode(HubRequest { spec, stdio_pid })
+    let stdio: Vec<i32> = [0, 1, 2]
+    if !hub_send_launch(fd, request, stdio) {
+        let _ = Linux.close(fd)
+        fail Invalid { why: "cannot send launch request to rootless hub" }
+    }
+    let reply = hub_read_line(fd, 65536) ?? {
+        let _ = Linux.close(fd)
+        fail Invalid { why: "rootless hub closed launch connection" }
+    }
+    if reply == "ok" { return fd }
+    let _ = Linux.close(fd)
+    let why = std.text.strip_prefix(reply, "error ") ?? reply.clone()
+    fail Invalid { why }
+}
+
+/// Block until the hub reports the container launcher exited; returns its status.
+pub fn hub_wait(fd: i32) -> i32 needs { Linux } {
+    let line = hub_read_line(fd, 4096) ?? {
+        let _ = Linux.close(fd)
+        return 126
+    }
+    let _ = Linux.close(fd)
+    let code_text = std.text.strip_prefix(line, "exit ") ?? return 126
+    let parsed = std.text.parse_u64(code_text.trim()) ?? return 126
+    if parsed > 255 { 126 } else { parsed.to_i32() }
+}
+
+
+fn hub_net_request(home: str, request: str, fd: i32)
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+    fails { Invalid }
+{
+    let sock_path = hub_ensure(home)?
+    let conn = hub_connect_fd(sock_path)
+    if conn < 0 { fail Invalid { why: "cannot connect to rootless hub: $sock_path" } }
+    let sent = if fd >= 0 { hub_send_launch(conn, request, [fd]) } else { hub_write_line(conn, request) }
+    if !sent {
+        let _ = Linux.close(conn)
+        fail Invalid { why: "cannot send network request to rootless hub" }
+    }
+    let reply = hub_read_line(conn, 65536) ?? {
+        let _ = Linux.close(conn)
+        fail Invalid { why: "rootless hub closed network connection" }
+    }
+    let _ = Linux.close(conn)
+    if reply == "ok" { return }
+    fail Invalid { why: std.text.strip_prefix(reply, "error ") ?? reply.clone() }
+}
+
+/// Attach a network interface through the rootless hub (netns_fd is duplicated
+/// to the hub via SCM_RIGHTS).
+pub fn hub_net_attach(home: str, netns_fd: i32, op: HubNetOp)
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+    fails { Invalid }
+{
+    hub_net_request(home, std.json.encode(op), netns_fd)?
+}
+
+/// Delete a hub-side veth (its peer in the container netns is removed by the
+/// kernel with the veth pair).
+pub fn hub_net_detach(home: str, veth_host: str)
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+    fails { Invalid }
+{
+    hub_net_request(home, std.json.encode(HubNetOp { op: "detach", veth_host: veth_host.clone() }), -1)?
+}

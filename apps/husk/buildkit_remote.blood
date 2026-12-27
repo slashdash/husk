@@ -1,0 +1,129 @@
+namespace husk
+
+fn bk_url_before_fragment(raw: str) -> str {
+    let pair = raw.split_once("#") ?? return raw.clone()
+    pair.before.clone()
+}
+
+fn bk_remote_is_git(raw: str) -> bool {
+    let url = bk_url_before_fragment(raw)
+    if url.starts_with("git@") || url.starts_with("git://") || url.starts_with("ssh://") { return true }
+    if url.ends_with(".git") { return true }
+    if url.contains("github.com/") || url.contains("gitlab.com/") || url.contains("bitbucket.org/") { return true }
+    false
+}
+
+fn bk_remote_http_download(url: str, dest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let req = http.ClientRequest.get(url)
+    req.max_response_bytes = 268435456
+    req.timeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: 300_000, total_ms: 300_000, idle_ms: 300_000 }
+    let cfg = http.ClientFetchConfig { allow_http: url.starts_with("http://"), allow_private_ips: true }
+    let reply = provide { http.ClientFetch(cfg) } {
+        http.Client.execute(req) ?? fail runtime.Invalid { why: "remote build context fetch failed" }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail runtime.Invalid { why: "remote build context fetch failed: HTTP ${reply.status}" }
+    }
+    let parent = std.path.parent(dest) ?? ""
+    if parent != "" { std.sys.Fs.make_dir_all(parent)? }
+    let raw = try {
+        let f = std.os.open(dest, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), 384)?
+        std.os.into_raw(move f)
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, dest) }
+    let ok = runtime.write_all_fd(raw, reply.body.view_of())
+    let _ = runtime.Linux.close(raw)
+    ok
+}
+
+fn bk_git_source(url: str, ref: str) fails { runtime.Invalid } {
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("git://") ||
+        url.starts_with("ssh://") || url.starts_with("git@")) {
+        fail runtime.Invalid { why: "unsupported git context transport" }
+    }
+    if ref.starts_with("-") { fail runtime.Invalid { why: "invalid git context ref" } }
+    for value in [url.clone(), ref.clone()] {
+        for i in 0..value.len() {
+            if value.byte(i) <= 32 || value.byte(i) == 127 {
+                fail runtime.Invalid { why: "invalid git context URL or ref" }
+            }
+        }
+    }
+}
+
+fn bk_git_clone(url: str, fragment: str, base: str) -> str
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, std.sys.Stdio }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let ref = fragment.clone()
+    let subdir = ""
+    if fragment != "" {
+        let pair = fragment.split_once(":") ?? std.text.Pair { before: fragment.clone(), after: "" }
+        ref = pair.before.trim().clone()
+        subdir = pair.after.trim().clone()
+    }
+    bk_git_source(url, ref)?
+    if subdir != "" && subdir != "." && subdir != "./" {
+        subdir = bk_safe_rel(subdir) ?? fail runtime.Invalid { why: "invalid git context subdirectory" }
+    } else { subdir = "" }
+    if runtime.run_command_quiet(["git", "--version"]) != 0 {
+        fail runtime.Invalid { why: "git build context requires the git executable" }
+    }
+    let repo = "$base/git"
+    std.sys.Fs.make_dir_all(base)?
+    let cloned = if ref != "" {
+        runtime.run_command_quiet(["git", "clone", "--depth", "1", "--branch", ref.clone(), "--", url.clone(), repo.clone()]) == 0
+    } else {
+        runtime.run_command_quiet(["git", "clone", "--depth", "1", "--", url.clone(), repo.clone()]) == 0
+    }
+    if !cloned {
+        let _ = try { std.sys.Fs.remove_tree(repo)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(base)?
+        if runtime.run_command_quiet(["git", "clone", "--", url.clone(), repo.clone()]) != 0 {
+            let _ = try { std.sys.Fs.remove_tree(repo)?; true } catch { std.sys.IoError { .. } => false }
+            fail runtime.Invalid { why: "git clone failed" }
+        }
+        if ref != "" && runtime.run_command_quiet(["git", "-C", repo.clone(), "checkout", ref.clone(), "--"]) != 0 {
+            let _ = try { std.sys.Fs.remove_tree(repo)?; true } catch { std.sys.IoError { .. } => false }
+            fail runtime.Invalid { why: "git checkout failed: $ref" }
+        }
+    }
+    let _ = try { std.sys.Fs.remove_tree("$repo/.git")?; true } catch { std.sys.IoError { .. } => false }
+    if subdir != "" {
+        let sub = "$repo/$subdir"
+        check_parent_chain(repo, subdir, false)?
+        if !(std.sys.Fs.exists(sub)?) || !(std.sys.Fs.lstat(sub)?.kind is .Dir) {
+            fail runtime.Invalid { why: "git context subdirectory not found: $subdir" }
+        }
+        return sub
+    }
+    repo
+}
+
+/// Fetch a remote HTTP(S) tar/tar.gz or git build context into `base` and
+/// return the resulting local context directory.
+pub fn buildkit_fetch_remote_context(raw_url: str, base: str) -> str
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let url = bk_url_before_fragment(raw_url)
+    if url == "" { fail runtime.Invalid { why: "empty remote build context URL" } }
+    let fragment = (raw_url.split_once("#") ?? std.text.Pair { before: raw_url.clone(), after: "" }).after.clone()
+    if bk_remote_is_git(raw_url) {
+        return bk_git_clone(url, fragment, base)?
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        fail runtime.Invalid { why: "unsupported remote build context URL: $raw_url" }
+    }
+    let download = "$base/context.download"
+    if !(bk_remote_http_download(url, download)?) { fail runtime.Invalid { why: "cannot write remote build context download" } }
+    let context = "$base/context"
+    std.sys.Fs.make_dir_all(context)?
+    if !extract_build_context_file(context, download) {
+        fail runtime.Invalid { why: "remote build context is not a supported tar/tar.gz archive" }
+    }
+    let _ = try { std.sys.Fs.remove(download)?; true } catch { std.sys.IoError { .. } => false }
+    context
+}

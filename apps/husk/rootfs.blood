@@ -1,0 +1,688 @@
+namespace husk
+
+const ROOTFS_MAX_ENTRIES: u64 = 500000
+const ROOTFS_MAX_FILE_BYTES: u64 = 8589934592
+const ROOTFS_MAX_TOTAL_BYTES: u64 = 17179869184
+
+@derive(Copy)
+struct RStamp {
+    mode: u16 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    size: u64 = 0
+    sec: i64 = 0
+    nsec: i64 = 0
+}
+
+fn cstat_of(path: str) -> RStamp needs { std.os.Libc } fails { std.sys.IoError } {
+    let st = try { std.os.lstat(path)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    let t = std.sys.stat_mtime(st)
+    RStamp {
+        mode: std.sys.stat_mode(st),
+        uid: std.sys.stat_uid(st),
+        gid: std.sys.stat_gid(st),
+        size: if std.sys.stat_size(st) > 0 { std.sys.stat_size(st).to_u64() } else { 0 },
+        sec: t.sec,
+        nsec: t.nsec,
+    }
+}
+
+fn rootfs_present(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn cstat_opt(path: str) -> Option<RStamp> needs { std.os.Libc } {
+    try { .Some(cstat_of(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn mode_kind(mode: u16) -> u16 { mode & 0xf000 }
+fn is_dir_mode(mode: u16) -> bool { mode_kind(mode) == 0x4000 }
+fn is_file_mode(mode: u16) -> bool { mode_kind(mode) == 0x8000 }
+fn is_link_mode(mode: u16) -> bool { mode_kind(mode) == 0xa000 }
+
+/// Normalize a container path into a relative image path. Rejects traversal.
+fn container_rel(raw: str) -> str fails { runtime.Invalid } {
+    if raw == "" || !raw.starts_with("/") {
+        fail runtime.Invalid { why: "container path must be absolute: $raw" }
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0 { fail runtime.Invalid { why: "NUL in container path" } }
+    }
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { fail runtime.Invalid { why: "container path escapes root: $raw" } }
+        if parts.len() >= 256 { fail runtime.Invalid { why: "container path too deep: $raw" } }
+        parts.push(part.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+fn member_rel(raw: str) -> str fails { runtime.Invalid } {
+    if raw == "" { return "" }
+    if raw.starts_with("/") { fail runtime.Invalid { why: "absolute archive member: $raw" } }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0 { fail runtime.Invalid { why: "NUL in archive member" } }
+    }
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { fail runtime.Invalid { why: "parent in archive member: $raw" } }
+        if parts.len() >= 256 { fail runtime.Invalid { why: "archive member too deep: $raw" } }
+        parts.push(part.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+fn join_rel(a: str, b: str) -> str {
+    if a == "" { return b.clone() }
+    if b == "" { return a.clone() }
+    "$a/$b"
+}
+
+fn rel_arg(raw: str, dest: str) -> str {
+    if dest == "" { return raw.clone() }
+    if raw == "" { return dest.clone() }
+    "$dest/$raw"
+}
+
+fn remove_any(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let meta = std.sys.Fs.lstat(path) ?? return
+    if meta.kind is .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+}
+
+/// Walk normalized relative paths component by component. Reads and hardlink
+/// sources require existing directories; only extraction may create parents.
+fn check_parent_chain(root: str, rel: str, create: bool) needs { std.sys.Fs } fails { runtime.Invalid, std.sys.IoError } {
+    let parts = rel.split("/")
+    if parts.len() <= 1 { return }
+    let base = root.clone()
+    for i in 0..parts.len() - 1 {
+        base.push("/${parts[i]}")
+        let st = try { std.sys.Fs.lstat(base)? } catch {
+            std.sys.IoError { kind, path } => {
+                if !create || kind != .NotFound { fail std.sys.IoError { kind, path } }
+                std.sys.Fs.create_dir_mode(base, 493)?
+                continue
+            },
+        }
+        if !(st.kind is .Dir) { fail runtime.Invalid { why: "archive parent is not a directory: ${parts[i]}" } }
+    }
+}
+
+/// Safe recursive tree copy inside the mounted rootfs or to the host.
+fn copy_tree_plain(src: str, dst: str, depth: u64) needs { std.sys.Fs, std.os.Libc, runtime.Linux } fails { runtime.Invalid, std.sys.IoError } {
+    if depth > 256 { fail runtime.Invalid { why: "copy tree too deep" } }
+    let st = cstat_of(src)?
+    if is_link_mode(st.mode) {
+        let target = std.sys.Fs.read_link(src)?
+        if rootfs_present(dst) { remove_any(dst)? }
+        std.sys.Fs.symlink(target, dst)?
+        return
+    }
+    if is_dir_mode(st.mode) {
+        if rootfs_present(dst) {
+            if !(std.sys.Fs.lstat(dst)?.kind is .Dir) { fail runtime.Invalid { why: "copy destination is not a directory: $dst" } }
+        } else {
+            std.sys.Fs.create_dir_mode(dst, (st.mode & 4095).to_u32() | 448)?
+        }
+        for entry in std.sys.Fs.list(src)? {
+            copy_tree_plain("$src/${entry.name}", "$dst/${entry.name}", depth + 1)?
+        }
+        return
+    }
+    if !is_file_mode(st.mode) { fail runtime.Invalid { why: "unsupported filesystem entry: $src" } }
+    let parent = std.path.parent(dst) ?? ""
+    if parent != "" && parent != "." { std.sys.Fs.make_dir_all(parent)? }
+    if rootfs_present(dst) { remove_any(dst)? }
+    let in_fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let out_fd = try { std.os.open(dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), (st.mode & 511).to_u32())? }
+        catch { std.os.Errno { code } => fail std.sys.io_of(code, dst) }
+    let raw = std.os.into_raw(move out_fd)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    try {
+        while true {
+            chunk.clear()
+            let n = std.sys.Fs.read_some(in_fd, mut chunk)?
+            if n == 0 { break }
+            if !runtime.write_all_fd(raw, chunk.view_of()) { fail std.sys.io_of(std.os.EIO, dst) }
+        }
+    } catch {
+        err => { let _ = runtime.Linux.close(raw); fail err }
+    }
+    let _ = runtime.Linux.close(raw)
+}
+
+fn export_flush(fd: i32, mut out: Vec<u8>) -> bool needs { runtime.Linux } {
+    if out.len() == 0 { return true }
+    if !runtime.write_all_fd(fd, out.view_of()) { return false }
+    out.clear()
+    true
+}
+
+fn export_entry(root: str, rel: str, name: str, depth: u64, mut writer: tar.Writer, raw_fd: i32, mut out: Vec<u8>, mut entries: u64, mut total: u64) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    if depth > 256 || entries >= ROOTFS_MAX_ENTRIES { return false }
+    let full = if rel == "" { root.clone() } else { "$root/$rel" }
+    let st = cstat_of(full) ?? return false
+    let mode = st.mode & 4095
+    entries += 1
+    if is_link_mode(st.mode) {
+        let target = std.sys.Fs.read_link(full) ?? return false
+        let h = tar.Header { path: name.clone(), kind: .Symlink, link: target, mode: (mode | 511).to_u32(), uid: st.uid.to_u64(), gid: st.gid.to_u64(), mtime: st.sec, mtime_nsec: st.nsec.to_u32() }
+        try { writer.begin_entry(h, mut out)?; writer.end_entry(mut out)? } catch { err => { let _ = err; return false } }
+        return true
+    }
+    if is_dir_mode(st.mode) {
+        let path = if name.ends_with("/") { name.clone() } else { "$name/" }
+        let h = tar.Header { path, kind: .Directory, mode: (mode | 448).to_u32(), uid: st.uid.to_u64(), gid: st.gid.to_u64(), mtime: st.sec, mtime_nsec: st.nsec.to_u32() }
+        try { writer.begin_entry(h, mut out)?; writer.end_entry(mut out)? } catch { err => { let _ = err; return false } }
+        if out.len() >= 65536 && !export_flush(raw_fd, mut out) { return false }
+        let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(full) ?? return false]
+        names.sort()
+        for child in names {
+            let crel = if rel == "" { child.clone() } else { "$rel/$child" }
+            if !export_entry(root, crel, "$name/$child", depth + 1, mut writer, raw_fd, mut out, mut entries, mut total) { return false }
+        }
+        return true
+    }
+    if !is_file_mode(st.mode) { return false }
+    if st.size > ROOTFS_MAX_FILE_BYTES || st.size > ROOTFS_MAX_TOTAL_BYTES - total { return false }
+    total += st.size
+    let h = tar.Header { path: name.clone(), size: st.size, mode: mode.to_u32(), uid: st.uid.to_u64(), gid: st.gid.to_u64(), mtime: st.sec, mtime_nsec: st.nsec.to_u32() }
+    let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let ok = try {
+        writer.begin_entry(h, mut out)?
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let read: u64 = 0
+        while read < st.size {
+            chunk.clear()
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 || n > st.size - read { fail tar.Error.EntryUnderrun { declared: st.size, written: read } }
+            writer.write_data(chunk.view_of(), mut out)?
+            read += n
+            if out.len() >= 131072 && !export_flush(raw_fd, mut out) { fail tar.Error.WrongState { at: 0 } }
+        }
+        writer.end_entry(mut out)?
+        true
+    } catch {
+        err => { let _ = err; false }
+    }
+    ok && export_flush(raw_fd, mut out)
+}
+
+fn perform_export_tar(root: str, sub_raw: str, dest: str) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let rel = container_rel(sub_raw) ?? return 1
+    check_parent_chain(root, rel, false) ?? return 1
+    let source = if rel == "" { root.clone() } else { "$root/$rel" }
+    let meta = cstat_of(source) ?? return 1
+    let fd = std.os.open(dest, 0x800241, 420) ?? return 1
+    let raw = std.os.into_raw(move fd)
+    let writer = tar.Writer.with_options(tar.Options.raw())
+    let out: Vec<u8> = []
+    let entries: u64 = 0
+    let total: u64 = 0
+    let ok = try {
+        if rel == "" {
+            let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(root)?]
+            names.sort()
+            for name in names {
+                if !export_entry(root, name, name, 0, mut writer, raw, mut out, mut entries, mut total) { fail tar.Error.WrongState { at: 0 } }
+            }
+        } else {
+            let parent = std.path.parent(rel) ?? ""
+            let base = std.path.file_name(rel) ?? fail runtime.Invalid { why: "invalid archive path" }
+            let ok_entry = export_entry(root, rel, base, 0, mut writer, raw, mut out, mut entries, mut total)
+            let _ = parent
+            if !ok_entry { fail tar.Error.WrongState { at: 0 } }
+        }
+        writer.finish(mut out)?
+        true
+    } catch { err => { let _ = err; false } }
+    let flushed = export_flush(raw, mut out)
+    let _ = runtime.Linux.close(raw)
+    if ok && flushed && (is_dir_mode(meta.mode) || is_file_mode(meta.mode) || is_link_mode(meta.mode)) { 0 } else { 1 }
+}
+
+fn extract_stream(root: str, sub_raw: str, src: str, build_context: bool) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let sub = container_rel(sub_raw) ?? return 1
+    let fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow) ?? return 1
+    defer std.sys.Fs.close_quiet(move fd)
+    let reader = tar.Reader.with_options(tar.Options { max_entry_bytes: ROOTFS_MAX_FILE_BYTES, ..tar.Options.raw() })
+    let seen: Set<str> = Set.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let out: Vec<u8> = []
+    let entries: u64 = 0
+    let total: u64 = 0
+    let state_raw: i32 = -1
+    let state_dst = ""
+    let state_mode: u32 = 420
+    let done = false
+    let eof = false
+    let ok = try {
+        while !done {
+            let step = reader.next() ?? fail runtime.Invalid { why: "malformed archive" }
+            match step {
+                .NeedMore => {
+                    if eof { fail runtime.Invalid { why: "short archive" } }
+                    chunk.clear()
+                    let n = std.sys.Fs.read_some(fd, mut chunk)?
+                    if n == 0 { eof = true; reader.finish() } else { reader.push(chunk.view_of()) }
+                },
+                .Entry(h) => {
+                    entries += 1
+                    if entries > ROOTFS_MAX_ENTRIES || (build_context && entries > 200000) { fail runtime.Invalid { why: "archive exceeds entry limit" } }
+                    if h.size > ROOTFS_MAX_FILE_BYTES || h.size > ROOTFS_MAX_TOTAL_BYTES - total { fail runtime.Invalid { why: "archive exceeds size limit" } }
+                    total += h.size
+                    if build_context && total > BK_MAX_CONTEXT { fail runtime.Invalid { why: "build context exceeds size limit" } }
+                    let member = member_rel(h.path)?
+                    if member == "" && h.kind is .Directory { state_raw = -1; continue }
+                    if member == "" { fail runtime.Invalid { why: "empty archive member" } }
+                    let rel = join_rel(sub, member)
+                    if build_context {
+                        if seen.contains(rel) { fail runtime.Invalid { why: "duplicate build context entry: $rel" } }
+                        let _ = seen.insert(rel.clone())
+                    }
+                    check_parent_chain(root, rel, true)?
+                    let dst = "$root/$rel"
+                    let mode = if build_context { h.mode & 511 } else { h.mode & 4095 }
+                    state_dst = dst.clone()
+                    state_mode = mode
+                    match h.kind {
+                        .Directory => {
+                            state_raw = -1
+                            if rootfs_present(dst) {
+                                let st = cstat_of(dst)?
+                                if !is_dir_mode(st.mode) { remove_any(dst)?; std.sys.Fs.create_dir_mode(dst, mode | 448)? }
+                            } else { std.sys.Fs.create_dir_mode(dst, mode | 448)? }
+                            provide { std.mem.Arena } {
+                                let cpath = std.ffi.CStr.from_str(dst)?
+                                let _ = runtime.Linux.chmod_path(cpath, mode | 448) ?? 0
+                            }
+                        },
+                        .Symlink => {
+                            state_raw = -1
+                            if rootfs_present(dst) { remove_any(dst)? }
+                            std.sys.Fs.symlink(h.link, dst)?
+                        },
+                        .Hardlink => {
+                            state_raw = -1
+                            let target_member = member_rel(h.link)?
+                            let target_rel = join_rel(sub, target_member)
+                            check_parent_chain(root, target_rel, false)?
+                            let target = "$root/$target_rel"
+                            let st = cstat_of(target) ?? fail runtime.Invalid { why: "hardlink target missing: ${h.link}" }
+                            if !is_file_mode(st.mode) { fail runtime.Invalid { why: "hardlink target is not a regular file" } }
+                            if rootfs_present(dst) { remove_any(dst)? }
+                            try { std.os.link(target, dst)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, dst) }
+                        },
+                        .Regular => {
+                            if rootfs_present(dst) { remove_any(dst)? }
+                            let ofd = try { std.os.open(dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 384)? }
+                                catch { std.os.Errno { code } => fail std.sys.io_of(code, dst) }
+                            state_raw = std.os.into_raw(move ofd)
+                        },
+                    }
+                },
+                .Data { at, len } => {
+                    if state_raw >= 0 {
+                        let buf = reader.buffer()
+                        if !runtime.write_all_fd(state_raw, buf[at..at + len]) { fail std.sys.io_of(std.os.EIO, state_dst) }
+                    }
+                },
+                .EntryEnd => {
+                    if state_raw >= 0 {
+                        let raw = state_raw
+                        state_raw = -1
+                        let _ = runtime.Linux.close(raw)
+                        provide { std.mem.Arena } {
+                            let cpath = std.ffi.CStr.from_str(state_dst)?
+                            let _ = runtime.Linux.chmod_path(cpath, state_mode) ?? 0
+                        }
+                    }
+                },
+                .End => { done = true },
+            }
+        }
+        // Consume/validate trailing zero padding.
+        while true {
+            chunk.clear()
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 { break }
+            for i in 0..chunk.len() { if chunk.byte(i) != 0 { fail runtime.Invalid { why: "nonzero data after archive" } } }
+        }
+        true
+    } catch { err => { let _ = err; false } }
+    if state_raw >= 0 { let _ = runtime.Linux.close(state_raw) }
+    let _ = out
+    if ok { 0 } else { 1 }
+}
+
+fn perform_copy_out(root: str, sub_raw: str, dest: str) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let rel = container_rel(sub_raw) ?? return 1
+    check_parent_chain(root, rel, false) ?? return 1
+    let source = if rel == "" { root.clone() } else { "$root/$rel" }
+    if cstat_opt(source) is .None { return 1 }
+    try { copy_tree_plain(source, dest, 0)?; 0 } catch { err => { let _ = err; 1 } }
+}
+
+fn perform_copy_in(root: str, src: str, dest_raw: str) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let rel = container_rel(dest_raw) ?? return 1
+    check_parent_chain(root, rel, true) ?? return 1
+    let mut_rel = rel.clone()
+    let target_is_dir = {
+        if rel == "" { true }
+        else {
+            let existing = "$root/$rel"
+            if cstat_opt(existing) is .Some(st) { is_dir_mode(st.mode) }
+            else { dest_raw.ends_with("/") }
+        }
+    }
+    if target_is_dir {
+        let base = std.path.file_name(src) ?? ""
+        if base == "" || base == "." || base == ".." { return 1 }
+        if rel == "" { mut_rel = base.clone() } else { mut_rel = "$rel/$base" }
+    }
+    let target = "$root/$mut_rel"
+    let ok = try {
+        if target_is_dir { check_parent_chain(root, mut_rel, true)? }
+        copy_tree_plain(src, target, 0)?
+        true
+    } catch { err => { let _ = err; false } }
+    if ok { 0 } else { 1 }
+}
+
+fn scan_diff_tree(mut files: Map<str, RStamp>, root: str, rel: str, depth: u64) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, runtime.Invalid } {
+    if depth > 256 { fail runtime.Invalid { why: "diff tree too deep" } }
+    let base = if rel == "" { root.clone() } else { "$root/$rel" }
+    for entry in std.sys.Fs.list(base)? {
+        let name = if rel == "" { entry.name.clone() } else { "$rel/${entry.name}" }
+        let stamp = cstat_of("$root/$name")?
+        files.insert(name.clone(), stamp)
+        if is_dir_mode(stamp.mode) { scan_diff_tree(mut files, root, name, depth + 1)? }
+    }
+}
+
+fn diff_ignored(rel: str) -> bool {
+    if rel == "etc" { return true }
+    if rel == "proc" || rel.starts_with("proc/") { return true }
+    if rel == "dev" || rel.starts_with("dev/") { return true }
+    if rel == "sys" || rel.starts_with("sys/") { return true }
+    if rel == "etc/hosts" || rel == "etc/hostname" || rel == "etc/resolv.conf" { return true }
+    false
+}
+
+fn perform_diff(lower: str, root: str, out_path: str) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let old: Map<str, RStamp> = Map.new()
+    let now: Map<str, RStamp> = Map.new()
+    try { scan_diff_tree(mut old, lower, "", 0)? } catch { err => { let _ = err; return 1 } }
+    try { scan_diff_tree(mut now, root, "", 0)? } catch { err => { let _ = err; return 1 } }
+    let paths: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in old.keys_view() { if seen.insert(p.clone()) { paths.push(p.clone()) } }
+    for p in now.keys_view() { if seen.insert(p.clone()) { paths.push(p.clone()) } }
+    paths.sort()
+    let rows: Vec<str> = []
+    for path in paths {
+        if diff_ignored(path) { continue }
+        let a = old.get_view(path)
+        let b = now.get_view(path)
+        let kind: i64 = match (a, b) {
+            (.None, .Some(_)) => 1,
+            (.Some(_), .None) => 2,
+            (.Some(x), .Some(y)) => {
+                if x.mode == y.mode && x.uid == y.uid && x.gid == y.gid && x.size == y.size && x.sec == y.sec && x.nsec == y.nsec { continue }
+                0
+            },
+            (.None, .None) => continue,
+        }
+        rows.push("{\"Path\":${std.json.encode("/$path")},\"Kind\":$kind}")
+    }
+    let text = "[${std.text.join(rows, ",")}]"
+    let fd = try { std.os.open(out_path, 0x800241, 420)? } catch { std.os.Errno { .. } => return 1 }
+    let raw = std.os.into_raw(move fd)
+    let bytes = text.into_bytes()
+    let ok = runtime.write_all_fd(raw, bytes.view_of())
+    let _ = runtime.Linux.close(raw)
+    if ok { 0 } else { 1 }
+}
+
+fn perform_commit(root: str, config: ContainerConfig, store: str, tag: str) -> i32
+    needs { std.sys.Fs, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    let user = if config.uid == 0 && config.gid == 0 { "" } else { "${config.uid}:${config.gid}" }
+    let opts = oci.Options {
+        tag: tag.clone(),
+        env: config.env.clone(),
+        user,
+        cwd: config.cwd.clone(),
+        args: config.argv.clone(),
+        signal: config.stop_signal.clone(),
+    }
+    try { let _ = bpack.commit_directory(store, tag, root, mut opts)?; 0 } catch { err => { let _ = err; 1 } }
+}
+
+fn go_mode(mode: u16) -> u64 {
+    let perm = (mode & 4095).to_u64()
+    if is_dir_mode(mode) { return (1u64 << 31) | perm }
+    if is_link_mode(mode) { return (1u64 << 27) | perm }
+    perm
+}
+
+fn perform_stat(root: str, sub_raw: str, out_path: str) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let rel = container_rel(sub_raw) ?? return 1
+    check_parent_chain(root, rel, false) ?? return 1
+    let full = if rel == "" { root.clone() } else { "$root/$rel" }
+    let st = cstat_of(full) ?? return 1
+    let name = if rel == "" { "/" } else { std.path.file_name(rel) ?? rel.clone() }
+    let link_target = if is_link_mode(st.mode) { std.sys.Fs.read_link(full) ?? "" } else { "" }
+    let text = "{\"name\":${std.json.encode(name)},\"size\":${st.size},\"mode\":${go_mode(st.mode)},\"mtime\":\"1970-01-01T00:00:00Z\",\"linkTarget\":${std.json.encode(link_target)}}"
+    let fd = try { std.os.open(out_path, 0x800241, 420)? } catch { std.os.Errno { .. } => return 1 }
+    let raw = std.os.into_raw(move fd)
+    let bytes = text.into_bytes()
+    let ok = runtime.write_all_fd(raw, bytes.view_of())
+    let _ = runtime.Linux.close(raw)
+    if ok { 0 } else { 1 }
+}
+
+enum RootfsOp {
+    ExportTar { sub: str, dest: str }
+    ExtractTar { src: str, sub: str }
+    CopyOut { sub: str, dest: str }
+    CopyIn { src: str, sub: str }
+    Diff { lower: str, out: str }
+    Commit { store: str, tag: str }
+    Stat { sub: str, out: str }
+}
+
+fn perform_op(root: str, config: ContainerConfig, op: RootfsOp) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    match op {
+        .ExportTar { sub, dest } => perform_export_tar(root, sub, dest),
+        .ExtractTar { src, sub } => extract_stream(root, sub, src, false),
+        .CopyOut { sub, dest } => perform_copy_out(root, sub, dest),
+        .CopyIn { src, sub } => perform_copy_in(root, src, sub),
+        .Diff { lower, out } => perform_diff(lower, root, out),
+        .Commit { store, tag } => perform_commit(root, config, store, tag),
+        .Stat { sub, out } => perform_stat(root, sub, out),
+    }
+}
+
+/// Run a filesystem operation against the container's merged rootfs. Overlay
+/// containers mount their layer stack in a private user+mount namespace so the
+/// host rootfs directory stays untouched.
+fn run_rootfs_op(config: ContainerConfig, op: RootfsOp) -> i32
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    if config.layout != "overlay" || config.lower == "" {
+        return perform_op(config.rootfs, config, op)
+    }
+    let host_uid = runtime.Linux.uid()
+    let host_gid = runtime.Linux.gid()
+    let rootless = host_uid != 0
+    let mapping = if rootless { runtime.id_map() } else { runtime.IdMap {} }
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = runtime.Linux.pair(1, 0x80001, 0, mut fds) ?? return 1
+    let pid = runtime.fork_process() ?? 1
+    if pid == 0 {
+        let _ = runtime.Linux.close(fds.read)
+        let code = try {
+            runtime.enter_user_ns(fds.write, rootless)?
+            let _ = runtime.Linux.unshare(0x20000)? // CLONE_NEWNS
+            let _ = runtime.Linux.mount(c"", c"/", c"", 0x44000, c"")?
+            runtime.mount_overlay(runtime.OverlayPaths {
+                rootfs: config.rootfs.clone(),
+                lower: config.lower.clone(),
+                upper: config.upper.clone(),
+                work: config.work.clone(),
+            })?
+            perform_op(config.rootfs, config, op)
+        } catch { err => { let _ = err; 1 } }
+        runtime.Linux.quit(code)
+        return 1
+    }
+    let _ = runtime.Linux.close(fds.write)
+    if rootless {
+        let setup = try {
+            runtime.configure_child(pid, fds.read, host_uid, host_gid, mapping)?
+            true
+        } catch { err => { let _ = err; false } }
+        if !setup {
+            let _ = runtime.wait_process(pid) ?? 0
+            return 1
+        }
+    } else {
+        let _ = runtime.Linux.close(fds.read)
+    }
+    runtime.wait_process(pid) ?? 1
+}
+
+pub fn archive_export(config: ContainerConfig, sub: str, dest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    run_rootfs_op(config, RootfsOp.ExportTar { sub: sub.clone(), dest: dest.clone() }) == 0
+}
+
+pub fn archive_import(config: ContainerConfig, src: str, dest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    run_rootfs_op(config, RootfsOp.ExtractTar { src: src.clone(), sub: dest.clone() }) == 0
+}
+
+pub fn copy_out_file(config: ContainerConfig, sub: str, dest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    run_rootfs_op(config, RootfsOp.CopyOut { sub: sub.clone(), dest: dest.clone() }) == 0
+}
+
+pub fn copy_in_file(config: ContainerConfig, src: str, dest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    run_rootfs_op(config, RootfsOp.CopyIn { src: src.clone(), sub: dest.clone() }) == 0
+}
+
+pub fn diff_rootfs(config: ContainerConfig, lower: str, out_path: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    run_rootfs_op(config, RootfsOp.Diff { lower: lower.clone(), out: out_path.clone() }) == 0
+}
+
+pub fn commit_container_rootfs(config: ContainerConfig, store: str, tag: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    run_rootfs_op(config, RootfsOp.Commit { store: store.clone(), tag: tag.clone() }) == 0
+}
+
+pub fn extract_archive_to_dir(root: str, src: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    extract_stream(root, "/", src, false) == 0
+}
+
+/// Compute container changes relative to its image. Overlay containers compare
+/// against the cached lower tree; extracted containers materialize the image
+/// layers into a temporary base tree for the comparison.
+pub fn compute_changes(home: str, store: str, config: ContainerConfig, out_path: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if config.layout == "overlay" && config.lower != "" {
+        return diff_rootfs(config, config.lower, out_path);
+    }
+    let base = try { std.os.temp_dir(home, "base")? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(base) }
+    let prepared = try {
+        bpack.prepare_run(store, config.image, "", false, base, false)?
+    } catch { err => { let _ = err; return false } }
+    diff_rootfs(config, prepared.rootfs, out_path)
+}
+
+
+pub fn stat_container_path(config: ContainerConfig, sub: str, out_path: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+{
+    run_rootfs_op(config, RootfsOp.Stat { sub: sub.clone(), out: out_path.clone() }) == 0
+}
+
+
+/// Apply Docker import/commit style `-c` change instructions to an image config.
+pub fn apply_image_changes(mut opts: oci.Options, changes: Vec<str>) fails { runtime.Invalid, oci.Invalid } {
+    for change in changes {
+        let trimmed = change.trim()
+        if trimmed == "" { continue }
+        let words = trimmed.split_whitespace()
+        if words.len() < 2 { continue }
+        let op = std.text.ascii_lower_str(words[0])
+        let tail = (std.text.strip_prefix(trimmed, words[0]) ?? "").trim()
+        if op == "cmd" || op == "entrypoint" {
+            let values: Vec<str> = if tail.starts_with("[") {
+                std.json.decode<Vec<str>>(tail) ?? fail runtime.Invalid { why: "invalid CMD/ENTRYPOINT change" }
+            } else { tail.split_whitespace() }
+            if op == "cmd" { opts.args = values } else { opts.entry = values }
+        } else if op == "env" {
+            for item in words.slice(1, words.len()) { oci.environment(mut opts.env, item)? }
+        } else if op == "workdir" { opts.cwd = tail.clone() }
+        else if op == "user" { opts.user = tail.clone() }
+        else if op == "stopsignal" { opts.signal = tail.clone() }
+        else if op == "expose" {
+            let first = words[1]
+            opts.port = if first.contains("/") { first.clone() } else { "$first/tcp" }
+        } else if op == "volume" { opts.volume = tail.clone() }
+    }
+}
+
+/// Copy a materialized rootfs tree to a host directory for a local exporter.
+pub fn copy_rootfs_to_dir(root: str, dest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    try { copy_tree_plain(root, dest, 0)?; true } catch {
+        runtime.Invalid { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Write a materialized rootfs tree as a tar archive for a tar exporter.
+pub fn export_rootfs_tar(root: str, dest: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    perform_export_tar(root, "/", dest) == 0
+}

@@ -1,0 +1,140 @@
+namespace husk
+
+fn extract_build_entry(root: str, h: tar.Header, data: [u8], mut seen: Set<str>)
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let rel = member_rel(h.path)?
+    if rel == "" && h.kind is .Directory { return }
+    if rel == "" || seen.contains(rel) { fail runtime.Invalid { why: "invalid build context entry: ${h.path}" } }
+    let _ = seen.insert(rel.clone())
+    check_parent_chain(root, rel, true)?
+    let dest = "$root/$rel"
+    match h.kind {
+        .Directory => {
+            let mode = (h.mode & 511) | 448
+            if rootfs_present(dest) {
+                if !(std.sys.Fs.lstat(dest)?.kind is .Dir) {
+                    fail runtime.Invalid { why: "build context entry is not a directory: ${h.path}" }
+                }
+            } else {
+                std.sys.Fs.create_dir_mode(dest, mode)?
+                let _ = set_path_mode(dest, mode)
+            }
+        },
+        .Regular => {
+            let fd = std.sys.Fs.open(dest, .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data)?
+            let mode = if (h.mode & 511) == 0 { 420u32 } else { h.mode & 511 }
+            let _ = set_path_mode(dest, mode)
+        },
+        .Symlink => {
+            std.sys.Fs.symlink(h.link, dest)?
+        },
+        .Hardlink => {
+            let target = member_rel(h.link)?
+            check_parent_chain(root, target, false)?
+            let source = "$root/$target"
+            let st = std.sys.Fs.lstat(source) ?? fail runtime.Invalid { why: "build context hardlink target is missing: ${h.link}" }
+            if !(st.kind is .File) {
+                fail runtime.Invalid { why: "build context hardlink target is not a regular file: ${h.link}" }
+            }
+            try { std.os.link(source, dest)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, dest) }
+        },
+    }
+}
+
+/// Extract a Docker build context tar (sent by `docker build`) into `root`.
+pub fn extract_build_context(root: str, body: Vec<u8>)
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    let plain = body.view_of()
+    let offset: u64 = 0
+    let entries: u64 = 0
+    let seen: Set<str> = Set.new()
+    loop {
+        let step = reader.next() ?? fail runtime.Invalid { why: "invalid build context archive" }
+        match step {
+            .NeedMore => {
+                if offset >= plain.len() {
+                    fail runtime.Invalid { why: "truncated build context archive" }
+                }
+                let end = if plain.len() - offset > 512 { offset + 512 } else { plain.len() }
+                reader.push(plain[offset..end])
+                offset = end
+            },
+            .Entry(h) => {
+                entries += 1
+                if entries > 200000 { fail runtime.Invalid { why: "build context has too many entries" } }
+                let at = reader.offset()
+                if at > plain.len() || h.size > plain.len() - at {
+                    fail runtime.Invalid { why: "truncated build context entry" }
+                }
+                extract_build_entry(root, h, plain[at..at + h.size], mut seen)?
+            },
+            .Data { .. } | .EntryEnd => (),
+            .End => {
+                for i in offset..plain.len() {
+                    if plain[i] != 0 { fail runtime.Invalid { why: "nonzero data after build context archive" } }
+                }
+                break
+            },
+        }
+        offset += reader.skip_data()
+    }
+}
+
+fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Extract a build context archive from a file, decompressing gzip streams
+/// into a bounded temporary tar before extracting.
+pub fn extract_build_context_file(root: str, src: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+{
+    let fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow) ?? return false
+    let probe = std.bytes.Bytes.with_capacity(2)
+    let got = try { std.sys.Fs.read_some(fd, mut probe)? } catch { std.sys.IoError { .. } => 0 }
+    std.sys.Fs.close_quiet(move fd)
+    let gzip = got >= 2 && probe.byte(0) == 0x1f && probe.byte(1) == 0x8b
+    if !gzip {
+        return extract_stream(root, "/", src, true) == 0
+    }
+    let temp = "$src.decompressed"
+    let in_fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow) ?? return false
+    let out_raw = try {
+        let f = std.os.open(temp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), 384)?
+        std.os.into_raw(move f)
+    } catch {
+        std.os.Errno { .. } => {
+            std.sys.Fs.close_quiet(move in_fd)
+            return false
+        },
+    }
+    let decompressed = try {
+        let _ = std.compress.gzip.decompress_fd(in_fd.borrow(), 17179869184, |chunk: [u8]| -> bool {
+            runtime.write_all_fd(out_raw, chunk)
+        })?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    let _ = runtime.Linux.close(out_raw)
+    std.sys.Fs.close_quiet(move in_fd)
+    if !decompressed {
+        let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    let ok = extract_stream(root, "/", temp, true) == 0
+    let _ = try { std.sys.Fs.remove(temp)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}

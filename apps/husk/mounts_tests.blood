@@ -1,0 +1,72 @@
+namespace husk
+
+test "volume specs parse bind, named volumes, read-only, and reject bad specs" {
+    let bind = parse_volume_spec("/tmp/host:/data:ro")?
+    assert bind.kind == "bind" && bind.source == "/tmp/host" && bind.target == "/data" && bind.read_only
+    let vol = parse_volume_spec("myvol:/var/lib/data")?
+    assert vol.kind == "volume" && vol.name == "myvol" && vol.source == "myvol" && vol.target == "/var/lib/data" && !vol.read_only
+    let relative = parse_volume_spec("./data:/data:rw")?
+    assert relative.kind == "bind" && relative.source == "./data" && !relative.read_only
+    let anon = parse_volume_spec("/data")?
+    assert anon.kind == "volume" && anon.name == "" && anon.target == "/data" && anon.anonymous
+    assert (try parse_volume_spec("myvol:/")) is .Err
+    assert (try parse_volume_spec("myvol:/data/../etc")) is .Err
+    assert (try parse_volume_spec("myvol:/proc/x")) is .Err
+    assert (try parse_volume_spec("-bad:/data")) is .Err
+    assert (try parse_volume_spec("myvol:/data:bogus")) is .Err
+}
+
+test "long mount specs parse bind, volume, and readonly flags" {
+    let b = parse_mount_spec("type=bind,source=/tmp/host,target=/data,readonly")?
+    assert b.kind == "bind" && b.source == "/tmp/host" && b.target == "/data" && b.read_only
+    let v = parse_mount_spec("type=volume,src=myvol,dst=/var/lib/data")?
+    assert v.kind == "volume" && v.name == "myvol" && v.source == "myvol" && v.target == "/var/lib/data" && !v.read_only
+    let rw = parse_mount_spec("type=volume,source=myvol,target=/data,ro=true,rw=false")?
+    assert rw.read_only
+    let bad = try { parse_mount_spec("type=tmpfs,target=/data")?; false } catch {
+        runtime.Invalid { why } => why.contains("unsupported mount type"),
+    }
+    assert bad
+}
+
+test "mount parsing rejects duplicate container targets" {
+    let duplicate = try {
+        let _ = parse_mounts(["vol1:/data"], ["type=bind,source=/tmp/x,target=/data"])?
+        false
+    } catch {
+        runtime.Invalid { why } => why.contains("duplicate mount target"),
+    }
+    assert duplicate
+    let ok = parse_mounts(["vol1:/data", "/tmp/a:/other:ro"], ["type=bind,source=/tmp/b,target=/third"])?
+    assert ok.len() == 3 && ok[0].kind == "volume" && ok[1].kind == "bind" && ok[2].read_only == false
+}
+
+test "volume lifecycle round-trips on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, runtime.Linux } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-vol")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        assert list_volumes(base)?.len() == 0
+        ensure_volume(base, "data", false, 0, 0)?
+        ensure_volume(base, "data", false, 0, 0)?
+        assert list_volumes(base)?.len() == 1 && list_volumes(base)?[0] == "data"
+        assert std.sys.Fs.stat(volume_path(base, "data"))?.kind is .Dir
+        let bad_volume = try {
+            let _ = ensure_volume(base, "bad/name", false, 0, 0)?
+            false
+        } catch {
+            runtime.Invalid { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert bad_volume
+        remove_volume(base, "data", false)?
+        assert list_volumes(base)?.len() == 0
+        let missing = try {
+            remove_volume(base, "missing", false)?
+            false
+        } catch {
+            runtime.Invalid { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert missing
+    }
+}

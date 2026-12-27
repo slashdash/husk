@@ -1,0 +1,20 @@
+namespace runtime
+
+test "pty allocates, resizes, and carries bytes" {
+    provide { std.os.Libc, Linux } {
+        let (master, slave, path) = open_pty()?
+        assert path.starts_with("/dev/pts/")
+        set_pty_winsize(master, 37, 123)?
+        let (rows, cols) = pty_winsize(slave)?
+        assert rows == 37 && cols == 123
+        let _ = Linux.write(slave, b"ping\n")?
+        let (ready, _) = poll2(master, 1, -1, 0, 500)
+        assert ready
+        let buf: [u8; 32] = [0; 32]
+        let n = Linux.read(master, mut buf)?
+        assert n >= 4
+        assert (std.text.from_utf8_slice(buf[0..4]) ?? "") == "ping"
+        let _ = Linux.close(master)
+        let _ = Linux.close(slave)
+    }
+}

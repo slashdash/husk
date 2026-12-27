@@ -1,0 +1,162 @@
+namespace runtime
+
+fn bpf_insn(code: u16, jt: u8, jf: u8, k: u32) -> u64 {
+    code.to_u64() | (jt.to_u64() << 16) | (jf.to_u64() << 24) | (k.to_u64() << 32)
+}
+
+fn set_signal_handlers(signals: [i32], handler: u64) needs { Linux } {
+    for sig in signals { let _ = Linux.signal(sig, handler) }
+}
+
+/// Drop the capability bounding set, switch to the container user, then clear
+/// all capability sets. After execve no capabilities can be regained.
+pub fn drop_privileges(ids: UserIds) needs { Linux } fails { std.os.Errno } {
+    for cap in 0..64u64 {
+        let _ = Linux.prctl(24, cap, 0, 0, 0) ?? 0
+    }
+    drop_user(ids)?
+    let header = CapHeader { version: 0x20080522, pid: 0 }
+    let zero = CapData { effective: 0, permitted: 0, inheritable: 0 }
+    let data = CapDataPair { first: zero, second: zero }
+    let _ = Linux.capset(header, data)?
+}
+
+fn push_insn(mut bytes: Vec<u8>, insn: u64) {
+    for shift in 0..8u64 {
+        bytes.push(((insn >> (shift * 8)) & 255).to_u8())
+    }
+}
+
+fn install_bpf(bytes: Vec<u8>) needs { Linux } fails { std.os.Errno } {
+    let count = bytes.len() / 8
+    if count == 0 || count > 4096 { fail std.os.Errno { code: std.os.EINVAL } }
+    let ptr = Linux.malloc(bytes.len())
+    if ptr == 0 { fail std.os.Errno { code: std.os.ENOMEM } }
+    let _ = Linux.memcpy(ptr, bytes.view_of())
+    let prog = SockFprog { len: count.to_u16(), filter: ptr }
+    let _ = try {
+        let _ = Linux.seccomp_prctl(22, 2, prog)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            Linux.free(ptr)
+            fail std.os.Errno { code }
+        },
+    }
+    Linux.free(ptr)
+}
+
+fn seccomp_action_code(action: str, errno_ret: u32) -> Option<u32> {
+    if action == "SCMP_ACT_ALLOW" { return .Some(0x7fff0000) }
+    if action == "SCMP_ACT_ERRNO" { return .Some(0x00050000 | (errno_ret & 0xffff)) }
+    if action == "SCMP_ACT_KILL" || action == "SCMP_ACT_KILL_PROCESS" { return .Some(0x80000000) }
+    if action == "SCMP_ACT_KILL_THREAD" { return .Some(0x00000000) }
+    if action == "SCMP_ACT_TRAP" { return .Some(0x00030000) }
+    if action == "SCMP_ACT_LOG" { return .Some(0x7ffc0000) }
+    if action == "SCMP_ACT_TRACE" { return .Some(0x7ff00000 | (errno_ret & 0xffff)) }
+    .None
+}
+
+fn json_u32_opt(value: std.json.Value, fallback: u32) -> u32 {
+    std.json.decode<u32>(std.json.encode(value)) ?? fallback
+}
+
+fn seccomp_entries(profile: str) -> Option<(u32, Vec<(u32, u32)>)> {
+    let root = std.json.decode<std.json.Value>(profile) ?? return .None
+    let default_action = match root.get("defaultAction") ?? .Null {
+        .Str { value } => value.clone(),
+        _ => return .None,
+    }
+    let default_code = seccomp_action_code(default_action, json_u32_opt(root.get("errnoRet") ?? .Null, 1)) ?? return .None
+    let codes: Map<u32, u32> = Map.new()
+    match root.get("syscalls") ?? .Null {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let action = match item.get("action") ?? .Null {
+                    .Str { value } => value.clone(),
+                    _ => return .None,
+                }
+                let code = seccomp_action_code(action, json_u32_opt(item.get("errnoRet") ?? .Null, 1)) ?? return .None
+                match item.get("names") ?? .Null {
+                    .List { items: names } => {
+                        for j in 0..names.len() {
+                            match names.get(j) {
+                                .Str { value } => {
+                                    if syscall_number(value) is .Some(nr) { codes.insert(nr, code) }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => return .None,
+                }
+            }
+        },
+        .Null => (),
+        _ => return .None,
+    }
+    let keys = codes.keys()
+    keys.sort()
+    let entries: Vec<(u32, u32)> = []
+    for nr in keys {
+        let code = codes.get(nr) ?? default_code
+        if code != default_code { entries.push((nr, code)) }
+    }
+    .Some((default_code, entries))
+}
+
+pub fn seccomp_profile_valid(profile: str) -> bool {
+    if profile == "" || profile == "unconfined" { return true }
+    seccomp_entries(profile) is .Some(_)
+}
+
+/// Compile and install a custom Docker-style seccomp JSON profile. The empty
+/// string selects the built-in deny list; "unconfined" disables seccomp.
+pub fn install_seccomp_profile(profile: str) needs { Linux } fails { std.os.Errno } {
+    if profile == "" { install_seccomp()?; return }
+    if profile == "unconfined" { return }
+    let (default_code, entries) = seccomp_entries(profile) ?? fail std.os.Errno { code: std.os.EINVAL }
+    let bytes: Vec<u8> = []
+    push_insn(mut bytes, bpf_insn(0x20, 0, 0, 4))
+    push_insn(mut bytes, bpf_insn(0x15, 1, 0, 0xc000003e))
+    push_insn(mut bytes, bpf_insn(0x06, 0, 0, 0x00050001))
+    push_insn(mut bytes, bpf_insn(0x20, 0, 0, 0))
+    for entry in entries {
+        push_insn(mut bytes, bpf_insn(0x15, 0, 1, entry.0))
+        push_insn(mut bytes, bpf_insn(0x06, 0, 0, entry.1))
+    }
+    push_insn(mut bytes, bpf_insn(0x06, 0, 0, default_code))
+    install_bpf(bytes)?
+}
+
+/// Default-allow x86-64 seccomp filter with a deny list of escape-vector
+/// syscalls. Returns EPERM for denied calls.
+pub fn install_seccomp() needs { Linux } fails { std.os.Errno } {
+    let blocked: [u32; 37] = [
+        101, 103, 155, 163, 164, 165, 166, 167, 168, 169,
+        175, 176, 227, 246, 248, 249, 250, 272, 298, 304,
+        308, 310, 311, 313, 320, 321, 323, 425, 426, 427,
+        428, 429, 430, 431, 432, 433, 438,
+    ]
+    let bytes: Vec<u8> = []
+    // Load seccomp_data.arch (offset 4) and require x86-64.
+    push_insn(mut bytes, bpf_insn(0x20, 0, 0, 4))
+    push_insn(mut bytes, bpf_insn(0x15, 1, 0, 0xc000003e))
+    push_insn(mut bytes, bpf_insn(0x06, 0, 0, 0x00050001))
+    // Load seccomp_data.nr (offset 0).
+    push_insn(mut bytes, bpf_insn(0x20, 0, 0, 0))
+    for nr in blocked {
+        push_insn(mut bytes, bpf_insn(0x15, 0, 1, nr))
+        push_insn(mut bytes, bpf_insn(0x06, 0, 0, 0x00050001))
+    }
+    push_insn(mut bytes, bpf_insn(0x06, 0, 0, 0x7fff0000))
+    install_bpf(bytes)?
+}
+
+/// Write a procfs/sysfs/cgroup control file directly (no atomic rename).
+pub fn write_control(path: str, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, text)?
+}

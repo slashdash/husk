@@ -1,0 +1,62 @@
+namespace husk
+
+/// Each poll has a finite end even if the writer is faster than the reader.
+/// Compare the opened inode so an equal-sized replacement starts at byte zero.
+@derive(Copy)
+struct TailCursor {
+    id: Option<std.sys.FileId> = .None
+    offset: u64 = 0
+}
+
+fn tail_limit(file: std.os.Fd, path: str, mut cursor: TailCursor) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let st = std.sys.Fs.stat_fd(file)?
+    if !(st.kind is .File) { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    let id = st.file_id()
+    if id != cursor.id || st.len < cursor.offset { cursor.offset = 0 }
+    cursor.id = id
+    st.len
+}
+
+fn tail_read(file: std.os.Fd, mut cursor: TailCursor, end: u64, mut chunk: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if cursor.offset >= end { return false }
+    chunk.clear()
+    let left = end - cursor.offset
+    let n = std.sys.Fs.read_at(file, cursor.offset, if left > 65536 { 65536 } else { left }, mut chunk)?
+    cursor.offset += n
+    n > 0
+}
+
+@derive(Copy)
+enum LogSink {
+    Terminal,
+    Http(i32),
+    Attach(i32),
+}
+
+fn drain_log(log: str, mut cursor: TailCursor, sink: LogSink) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, runtime.Linux }
+    fails { std.sys.IoError }
+{
+    let file = try { std.sys.Fs.open(log, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .NotFound { return true }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let end = tail_limit(file, log, mut cursor)?
+    if cursor.offset == end { return true }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    while tail_read(file, mut cursor, end, mut chunk)? {
+        match sink {
+            .Terminal => std.sys.Stdio.write_out(chunk.view_of())?,
+            .Http(fd) => { if !frame_log(fd, chunk.view_of()) { return false } },
+            .Attach(fd) => { if !send_raw_frame(fd, chunk.view_of()) { return false } },
+        }
+    }
+    true
+}

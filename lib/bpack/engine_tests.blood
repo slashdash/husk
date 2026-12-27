@@ -1,0 +1,188 @@
+namespace bpack
+
+test "ignore globstar matches root and nested files and later exceptions win" {
+    let rules: Vec<Rule> = [
+        Rule { parts: ["**", "*.key"], include: false },
+        Rule { parts: ["state"], include: false },
+        Rule { parts: ["state", "include"], include: true },
+    ]
+    assert excluded(rules, "a/b.key")?
+    assert excluded(rules, "root.key")?
+    assert !excluded(rules, "root.key.txt")?
+    assert excluded(rules, "state/db/1")?
+    assert !excluded(rules, "state/include/a")?
+}
+
+test "Dockerfile words respect quote and escape boundaries" {
+    let vars: Map<str,str> = Map.new()
+    vars.insert("X", "test")
+    let result = words_of("NAME=\"$$X main\" LITERAL='$$X' path\\ with\\ spaces", vars)?
+    assert result.len() == 3 && result[0] == "NAME=test main"
+    assert result[1] == "LITERAL=$$X" && result[2] == "path with spaces"
+}
+
+test "replayed layers apply whiteouts and cannot restore corrupt blobs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, LinuxAttrs, LinuxBuild } {
+        let temp = temp_root(std.sys.temp_dir())?
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        let ws = Workspace { temp: temp.clone(), store: temp.clone(), cache: temp.clone(), uids: 1, gids: 1, overlay: false }
+        std.sys.Fs.make_dir_all("$temp/blobs/sha256")?
+        let stage = Stage {}
+        let base: Vec<u8> = []
+        oci.text(mut base, "a", "before")?
+        add_layer(ws, mut stage, move base)?
+        materialize(ws, mut stage)?
+        let old: Map<str,Stamp> = Map.new()
+        scan(mut old, stage.dir, "", 0)?
+        std.sys.Fs.remove("${stage.dir}/a")?
+        std.sys.Fs.write("${stage.dir}/b", std.bytes.of_str("after"))?
+        let diff = delta(ws, stage.dir, old)?
+        add_layer(ws, mut stage, move diff)?
+        let replay = stage_copy(stage)
+        materialize(ws, mut replay)?
+        assert !std.sys.Fs.exists("${replay.dir}/a")?
+        assert std.sys.Fs.read_text("${replay.dir}/b")? == "after"
+        let d = stage.layers[1]
+        std.sys.Fs.write(blob_path(temp, d.id), Vec.filled(d.size, 0u8))?
+        let corrupt = stage_copy(stage)
+        let failed = try { materialize(ws, mut corrupt)?; false } catch {
+            oci.Invalid { why } => why.starts_with("invalid content:"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert failed
+    }
+}
+
+test "an image link cannot redirect a later member into the host" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, LinuxAttrs, LinuxBuild } {
+        let temp = temp_root(std.sys.temp_dir())?
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        let root = temp_root(temp)?
+        let ws = Workspace { temp: temp.clone(), store: temp.clone(), cache: temp.clone(), uids: 1, gids: 1, overlay: false }
+        let data: Vec<u8> = []
+        oci.header(mut data, oci.Entry { path: "link", kind: .Symlink, link: temp.clone() }, [])?
+        oci.text(mut data, "link/x", "never")?
+        oci.finish_tar(mut data)
+        let failed = try { unpack_bytes(ws, root, data.view_of())?; false } catch {
+            oci.Invalid { why } => why.starts_with("not a directory:"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert failed
+        assert !std.sys.Fs.exists("$temp/x")?
+    }
+}
+
+test "registry plan deduplicates descriptors without reordering the image" {
+    let a = oci.descriptor("layer.v1.tar", sha("a"), 100)
+    let b = oci.descriptor("layer.v1.tar", sha("b"), 200)
+    let cfg = oci.descriptor("config.v1+json", sha("config"), 50)
+    let manifest = json("{\"config\":$cfg,\"layers\":[$a,$b,$a]}")?
+    let queue = plan_downloads(manifest)?
+    assert queue.len() == 3 && queue[0].id == sha("b") && queue[1].id == sha("a")
+    let layers = field(manifest, "layers")?
+    assert blob_info(layers.at(0)?)?.id == sha("a")
+    assert blob_info(layers.at(2)?)?.id == sha("a")
+    let conflict = oci.descriptor("layer.v1.tar", sha("a"), 101)
+    let invalid = json("{\"config\":$cfg,\"layers\":[$a,$conflict]}")?
+    assert (try plan_downloads(invalid)) is .Err
+}
+
+test "pulls bound parallel work and allow a large layer only in isolation" {
+    assert can_start(0, 0, 536870912)
+    assert !can_start(1, 536870912, 1)
+    assert can_start(5, 268435455, 1)
+    assert !can_start(5, 268435455, 2)
+    assert !can_start(6, 0, 1)
+}
+
+test "layer extraction rejects deep paths and hardlinks through symlinks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, LinuxAttrs, LinuxBuild } {
+        let temp = temp_root(std.sys.temp_dir())?
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        let root = temp_root(temp)?
+        let ws = Workspace { temp: temp.clone(), store: temp.clone(), cache: temp.clone(), uids: 1, gids: 1, overlay: false }
+        let deep: Vec<u8> = []
+        let name = "a"
+        for _ in 0..257u64 { name.push("/a") }
+        oci.header(mut deep, oci.Entry { path: name.clone(), kind: .Directory, mode: 493 }, [])?
+        oci.finish_tar(mut deep)
+        let too_deep = try { unpack_bytes(ws, root, deep.view_of())?; false } catch {
+            oci.Invalid { why } => why.contains("too deep"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert too_deep
+        let links: Vec<u8> = []
+        oci.header(mut links, oci.Entry { path: "link", kind: .Symlink, link: "/etc/passwd" }, [])?
+        oci.header(mut links, oci.Entry { path: "copy", kind: .Hardlink, link: "link" }, [])?
+        oci.finish_tar(mut links)
+        let bad_link = try { unpack_bytes(ws, root, links.view_of())?; false } catch {
+            oci.Invalid { why } => why.contains("bad hard link"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert bad_link
+        assert !std.sys.Fs.exists("$root/copy")?
+    }
+}
+
+test "build tree enforces byte and entry budgets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, LinuxAttrs, LinuxBuild } {
+        let temp = temp_root(std.sys.temp_dir())?
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        let src = "$temp/source"
+        std.sys.Fs.write(src, std.bytes.of_str("abcdef"))?
+        let st = std.sys.Fs.stat(src)?
+        let small = Tree { max_bytes: 5 }
+        let too_big = try { emit_path(mut small, src.clone(), "x", st, CopyMode {})?; false } catch {
+            oci.Invalid { why } => why.contains("size limit"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert too_big
+        let one = Tree { max_entries: 1 }
+        emit_path(mut one, src.clone(), "first", st, CopyMode {})?
+        let too_many = try { emit_path(mut one, src, "second", st, CopyMode {})?; false } catch {
+            oci.Invalid { why } => why.contains("entry limit"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert too_many
+    }
+}
+
+test "Dockerfile instruction count is bounded" {
+    let text = ""
+    for i in 0..4097u64 { text.push("RUN true\n") }
+    let rejected = try { let _ = instructions(text)?; false } catch {
+        oci.Invalid { why } => why.contains("too many Dockerfile instructions"),
+    }
+    assert rejected
+}
+
+test "streaming unpack handles gzip layers larger than the read chunk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, LinuxAttrs, LinuxBuild } {
+        let temp = temp_root(std.sys.temp_dir())?
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        let ws = Workspace { temp: temp.clone(), store: temp.clone(), cache: temp.clone(), uids: 1, gids: 1, overlay: false }
+        std.sys.Fs.make_dir_all("$temp/blobs/sha256")?
+        let payload: Vec<u8> = Vec.filled(70000, 65u8)
+        let layer: Vec<u8> = []
+        oci.header(mut layer, oci.Entry { path: "big.bin", size: payload.len(), mode: 420 }, [])?
+        layer.push_bytes(payload.view_of())
+        oci.pad(mut layer)
+        oci.header(mut layer, oci.Entry { path: "sub/", kind: .Directory, mode: 493 }, [])?
+        oci.text(mut layer, "sub/small.txt", "streamed")?
+        oci.finish_tar(mut layer)
+        let gz = std.compress.gzip.compress(layer.view_of())
+        let d = Blob { id: oci.digest(gz.view_of()), size: gz.len(), media: "$TAR_TYPE+gzip", diff: oci.digest(layer.view_of()) }
+        std.sys.Fs.write(blob_path(ws.cache, d.id), gz)?
+        let root = temp_root(temp)?
+        unpack(ws, root, d)?
+        let st = std.sys.Fs.stat("$root/big.bin")?
+        assert st.len == 70000
+        assert std.sys.Fs.read_text("$root/sub/small.txt")? == "streamed"
+        let bad = Blob { id: d.id, size: d.size, media: d.media, diff: oci.digest(std.bytes.of_str("wrong")) }
+        let rejected = try { unpack(ws, root, bad)?; false } catch {
+            oci.Invalid { why } => why.contains("digest"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert rejected
+    }
+}

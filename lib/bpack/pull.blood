@@ -1,0 +1,44 @@
+namespace bpack
+
+/// Pull a tagged image from its registry into the local OCI layout store.
+/// Returns the normalized tag. Refuses digest references for now.
+pub fn pull_image(store: str, name: str, authfile: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, LinuxAttrs, LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    if name == "" { fail oci.Invalid { why: "missing image name" } }
+    if name.contains("@") { fail oci.Invalid { why: "pulling by digest is not supported yet" } }
+    let registry_tag = registry_name(name)?
+    let tag = if registry_tag.starts_with("http://") {
+        image_name(std.text.strip_prefix(registry_tag, "http://") ?? registry_tag.clone())?
+    } else { registry_tag.clone() }
+    let store_root = std.sys.Fs.resolve(store)?
+    std.sys.Fs.make_dir_all(store_root)?
+    let cache = "$store_root/.cache"
+    let cache_dirs: Vec<str> = ["blobs/sha256", "refs", "verified", "roots", "paths", "runs"]
+    for sub in cache_dirs { std.sys.Fs.make_dir_all("$cache/$sub")? }
+    let temp = temp_root(cache)?
+    let ws = Workspace {
+        overlay: false,
+        cache: cache.clone(),
+        store: store_root.clone(),
+        temp: temp.clone(),
+        uids: mapped("uid", LinuxBuild.uid()),
+        gids: mapped("gid", LinuxBuild.gid()),
+    }
+    defer cleanup_workspace(ws)
+    let arch = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" }
+    let job = Build { store: store_root.clone(), authfile: authfile.clone(), arch: arch.clone(), pull: true }
+    let stage = base_image(job, ws, name, arch)?
+    let image = manifest_for(stage)
+    let dir = "$store_root/$tag"
+    std.sys.Fs.make_dir_all("$dir/blobs/sha256")?
+    for d in stage.layers {
+        install_blob(ws, blob_path(ws.cache, d.id), blob_path(dir, d.id), d)?
+    }
+    put(blob_path(dir, image.cid), std.bytes.of_str(image.config))?
+    put(blob_path(dir, image.mid), std.bytes.of_str(image.manifest))?
+    put("$dir/oci-layout", std.bytes.of_str(oci.LAYOUT))?
+    put("$dir/index.json", std.bytes.of_str(oci.image_index(tag, image.mid, image.manifest.len())))?
+    tag
+}

@@ -1,0 +1,379 @@
+namespace husk
+
+@derive(std.Json)
+pub struct NetworkConfig {
+    pub name: str = ""
+    pub id: str = ""
+    pub driver: str = "bridge"
+    pub subnet: str = ""
+    pub gateway: str = ""
+    pub ip6_subnet: str = ""
+    pub ip6_gateway: str = ""
+    pub labels: Map<str, str> = Map.new()
+}
+
+pub fn networks_root(home: str) -> str {
+    "$home/networks"
+}
+
+pub fn network_path(home: str, name: str) -> str {
+    "$home/networks/$name.json"
+}
+
+pub fn validate_network_name(name: str) fails { runtime.Invalid } {
+    validate_short_name("network", name)?
+}
+
+fn parse_ipv4(raw: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = raw.trim().split(".")
+    if parts.len() != 4 { return .None }
+    let vals: Vec<u8> = []
+    for part in parts {
+        let n = std.text.parse_u64(part.trim()) ?? return .None
+        if n > 255 { return .None }
+        vals.push(n.to_u8())
+    }
+    .Some((vals[0], vals[1], vals[2], vals[3]))
+}
+
+fn hex_u64(value: u64) -> str {
+    if value == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let v = value
+    while v > 0 {
+        let d = (v % 16).to_u8()
+        let c = if d < 10 { 48u8 + d } else { 87u8 + d }
+        digits.push(c)
+        v /= 16
+    }
+    let out: Vec<u8> = []
+    for i in 0..digits.len() { out.push(digits[digits.len() - 1 - i]) }
+    std.text.from_utf8_slice(out.view_of()) ?? "0"
+}
+
+/// Deterministic ULA /64 for an IPv4 subnet: 10.a.b.c/16|24 -> fd00:a:b:c::/64.
+pub fn ipv6_subnet_for_v4(subnet: str) -> str {
+    let (a, b, c, _d, _prefix) = parse_cidr(subnet) ?? return ""
+    "fd00:$a:$b:$c::/64"
+}
+
+pub fn ipv6_gateway_for_v4(subnet: str) -> str {
+    let subnet6 = ipv6_subnet_for_v4(subnet)
+    if subnet6 == "" { return "" }
+    let base = std.text.strip_suffix(subnet6, "/64") ?? subnet6.clone()
+    if base.ends_with("::") { "${base}1" } else { "$base::1" }
+}
+
+pub fn ipv6_for_ipv4(subnet: str, ip: str) -> str {
+    let (a, b, c, _d, _prefix) = parse_cidr(subnet) ?? return ""
+    let (x, y, z, w) = parse_ipv4(ip) ?? return ""
+    let _ = x
+    let _ = y
+    let host = (z.to_u64() << 8) | w.to_u64()
+    "fd00:$a:$b:$c::${hex_u64(host)}"
+}
+
+fn ipv6_in_prefix64(subnet6: str, gateway6: str) -> bool {
+    let found = subnet6.trim().split_once("/") ?? return false
+    if found.after != "64" { return false }
+    let net = runtime.ipv6_bytes(found.before) ?? return false
+    let gw = runtime.ipv6_bytes(gateway6) ?? return false
+    for i in 0..8 { if net[i] != gw[i] { return false } }
+    let nonzero = false
+    for i in 8..16 { if gw[i] != 0 { nonzero = true } }
+    nonzero
+}
+
+pub fn ipv6_available() -> bool needs { std.sys.Fs } {
+    let disable = std.sys.Fs.read_text("/proc/sys/net/ipv6/conf/all/disable_ipv6") ?? "1"
+    if disable.trim() != "0" { return false }
+    std.sys.Fs.exists("/proc/net/if_inet6") ?? false
+}
+
+/// Parse a supported IPv4 CIDR (/16 or /24) into its network octets and prefix.
+pub fn parse_cidr(raw: str) -> Option<(u8, u8, u8, u8, u8)> {
+    let pair = raw.trim().split_once("/") ?? return .None
+    let prefix = std.text.parse_u64(pair.after.trim()) ?? return .None
+    if prefix != 16 && prefix != 24 { return .None }
+    let (a, b, c, d) = parse_ipv4(pair.before) ?? return .None
+    if prefix == 16 && (c != 0 || d != 0) { return .None }
+    if prefix == 24 && d != 0 { return .None }
+    .Some((a, b, c, d, prefix.to_u8()))
+}
+
+fn cidr_gateway(subnet: str) -> str {
+    let (a, b, c, _d, prefix) = parse_cidr(subnet) ?? return ""
+    if prefix == 16 { "$a.$b.0.1" } else { "$a.$b.$c.1" }
+}
+
+fn gateway_in_subnet(subnet: str, gateway: str) -> bool {
+    let (a, b, c, _d, prefix) = parse_cidr(subnet) ?? return false
+    let (ga, gb, gc, gd) = parse_ipv4(gateway) ?? return false
+    if ga != a || gb != b { return false }
+    if prefix == 24 { return gc == c && gd >= 1 && gd <= 254 }
+    gd >= 1 && gd <= 254
+}
+
+pub fn network_bridge_name(id: str) -> str {
+    let short = if id.len() >= 8 { id[0..8] } else { id }
+    "husk$short"
+}
+
+pub fn allocate_network_ip(home: str, cfg: NetworkConfig) -> Option<str> needs { std.sys.Fs } {
+    let (a, b, c, _d, prefix) = parse_cidr(cfg.subnet) ?? return .None
+    let used: Set<str> = Set.new()
+    for name in list_containers(home) ?? [] {
+        let container = read_config(container_path(home, name)) ?? continue
+        let default_bridge = cfg.name == "bridge" && container.network == "bridge" && container.network_name == ""
+        if container.ip != "" && (container.network_name == cfg.name || container.networks.contains(cfg.name) || default_bridge) {
+            let _ = used.insert(container.ip.clone())
+        }
+        for att in container.attachments {
+            if att.network == cfg.name && att.ip != "" { let _ = used.insert(att.ip.clone()) }
+        }
+    }
+    if prefix == 24 {
+        for host in 2..255u64 {
+            let ip = "$a.$b.$c.$host"
+            if ip != cfg.gateway && !used.contains(ip) { return .Some(ip) }
+        }
+        return .None
+    }
+    for third in 0..256u64 {
+        for host in 2..255u64 {
+            let ip = "$a.$b.$third.$host"
+            if ip != cfg.gateway && !used.contains(ip) { return .Some(ip) }
+        }
+    }
+    .None
+}
+
+pub fn network_id(name: str) -> str {
+    oci.digest("husk-network:$name")
+}
+
+pub fn builtin_network(name: str) -> bool {
+    name == "bridge" || name == "host" || name == "none"
+}
+
+pub fn builtin_network_config(name: str) -> NetworkConfig {
+    if name == "host" {
+        NetworkConfig { name: "host", id: network_id("host"), driver: "host" }
+    } else if name == "none" {
+        NetworkConfig { name: "none", id: network_id("none"), driver: "null" }
+    } else {
+        NetworkConfig { name: "bridge", id: network_id("bridge"), driver: "bridge",
+            subnet: "10.88.0.0/16", gateway: "10.88.0.1",
+            ip6_subnet: "fd00:10:88:0::/64", ip6_gateway: "fd00:10:88:0::1" }
+    }
+}
+
+pub fn list_network_configs(home: str) -> Vec<NetworkConfig>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let out: Vec<NetworkConfig> = []
+    out.push(builtin_network_config("bridge"))
+    out.push(builtin_network_config("host"))
+    out.push(builtin_network_config("none"))
+    let root = networks_root(home)
+    if !(std.sys.Fs.exists(root) ?? false) { return out }
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) { return out }
+    for entry in std.sys.Fs.list(root)? {
+        if !entry.name.ends_with(".json") { continue }
+        let text = read_text_bounded_optional("$root/${entry.name}", MAX_METADATA_BYTES) ?? continue
+        let cfg = std.json.decode<NetworkConfig>(text) ?? continue
+        out.push(cfg)
+    }
+    out
+}
+
+pub fn find_network(home: str, query: str) -> Option<NetworkConfig> needs { std.sys.Fs } {
+    for n in list_network_configs(home) ?? [] {
+        if n.name == query || n.id == query || (query.len() >= 6 && n.id.starts_with(query)) {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+pub fn network_exists(home: str, name: str) -> bool needs { std.sys.Fs } {
+    if builtin_network(name) { return true }
+    find_network(home, name) is .Some(_)
+}
+
+pub fn create_network(home: str, cfg: NetworkConfig) needs { std.sys.Fs } fails { runtime.Invalid, std.sys.IoError } {
+    validate_network_name(cfg.name)?
+    if network_exists(home, cfg.name) { fail runtime.Invalid { why: "network with name ${cfg.name} already exists" } }
+    if cfg.driver != "bridge" { fail runtime.Invalid { why: "unsupported network driver: ${cfg.driver}" } }
+    if cfg.driver == "bridge" && !(std.sys.Fs.exists(networks_root(home)) ?? false) {
+        std.sys.Fs.make_dir_all(networks_root(home))?
+    }
+    let subnet = cfg.subnet.clone()
+    let gateway = cfg.gateway.clone()
+    if subnet == "" {
+        let used: Set<str> = Set.new()
+        for net in list_network_configs(home) ?? [] { let _ = used.insert(net.subnet.clone()) }
+        let chosen = ""
+        for third in 0..256u64 {
+            let candidate = "10.89.$third.0/24"
+            if !used.contains(candidate) { chosen = candidate.clone(); break }
+        }
+        if chosen == "" { fail runtime.Invalid { why: "no free default network subnet" } }
+        subnet = chosen.clone()
+        if gateway == "" { gateway = cidr_gateway(chosen) }
+    } else {
+        if parse_cidr(subnet) is .None { fail runtime.Invalid { why: "unsupported network subnet (use IPv4 /16 or /24): $subnet" } }
+        if gateway == "" { gateway = cidr_gateway(subnet) }
+        else if !gateway_in_subnet(subnet, gateway) { fail runtime.Invalid { why: "gateway $gateway is not inside subnet $subnet" } }
+    }
+    let ip6_subnet = if cfg.ip6_subnet != "" { cfg.ip6_subnet.clone() } else { ipv6_subnet_for_v4(subnet) }
+    let ip6_gateway = if cfg.ip6_gateway != "" { cfg.ip6_gateway.clone() } else if ip6_subnet != "" {
+        let base = std.text.strip_suffix(ip6_subnet, "/64") ?? ip6_subnet.clone()
+        if base.ends_with("::") { "${base}1" } else { "$base::1" }
+    } else { "" }
+    if ip6_subnet != "" && !ipv6_in_prefix64(ip6_subnet, ip6_gateway) {
+        fail runtime.Invalid { why: "unsupported IPv6 network subnet or gateway: $ip6_subnet $ip6_gateway" }
+    }
+    let saved = NetworkConfig {
+        name: cfg.name.clone(),
+        id: if cfg.id == "" { network_id(cfg.name) } else { cfg.id.clone() },
+        driver: cfg.driver.clone(),
+        subnet,
+        gateway,
+        ip6_subnet,
+        ip6_gateway,
+        labels: cfg.labels.clone(),
+    }
+    save_network_config(home, saved)?
+}
+
+pub fn save_network_config(home: str, cfg: NetworkConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(networks_root(home)) ?? false) {
+        std.sys.Fs.make_dir_all(networks_root(home))?
+    }
+    std.sys.Fs.write(network_path(home, cfg.name), "${std.json.encode(cfg)}\n".into_bytes().into_vec())?
+}
+
+pub fn network_containers(home: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for container in list_containers(home) ?? [] {
+        let cfg = read_config(container_path(home, container)) ?? continue
+        let attached = (attachment_for_network(cfg, name) is .Some(_))
+        if cfg.network_name == name || cfg.networks.contains(name) || attached {
+            out.push(container.clone())
+        } else if name == "bridge" && cfg.network == "bridge" && cfg.network_name == "" {
+            out.push(container.clone())
+        } else if name == "host" && cfg.network == "host" {
+            out.push(container.clone())
+        } else if name == "none" && cfg.network == "none" && cfg.network_name == "" {
+            out.push(container.clone())
+        }
+    }
+    out
+}
+
+pub fn remove_network(home: str, query: str, force: bool) needs { std.sys.Fs, std.os.Libc } fails { runtime.Invalid, std.sys.IoError } {
+    let net = find_network(home, query) ?? fail runtime.Invalid { why: "network $query not found" }
+    if builtin_network(net.name) { fail runtime.Invalid { why: "network ${net.name} is a built-in network" } }
+    let attached = network_containers(home, net.name)
+    if attached.len() > 0 && !force {
+        fail runtime.Invalid { why: "network ${net.name} has active endpoints" }
+    }
+    for container in attached {
+        let dir = container_path(home, container)
+        let cfg = read_config(dir) ?? continue
+        let filtered: Vec<str> = []
+        for n in cfg.networks { if n != net.name { filtered.push(n.clone()) } }
+        cfg.networks = move filtered
+        let kept_atts: Vec<NetworkAttachment> = []
+        for a in cfg.attachments { if a.network != net.name { kept_atts.push(a.clone()) } }
+        cfg.attachments = move kept_atts
+        if cfg.network_name == net.name { cfg.network_name = "" }
+        save_config(dir, cfg) ?? continue
+    }
+    if attached.len() > 0 { sync_bridge_hosts(home) }
+    let path = network_path(home, net.name)
+    if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove(path)? }
+}
+
+pub fn connect_network(home: str, network_query: str, container_name: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    validate_container_name(container_name)?
+    let allocation = create_lock(home)?
+    defer std.os.close_quiet(move allocation)
+    let guard = container_lock(home, container_name)?
+    defer std.os.close_quiet(move guard)
+    let net = find_network(home, network_query) ?? fail runtime.Invalid { why: "network $network_query not found" }
+    if net.driver != "bridge" { fail runtime.Invalid { why: "network ${net.name} does not support container endpoints" } }
+    let dir = existing_container_dir(home, container_name)?
+    let cfg = read_config(dir)?
+    if cfg.network == "host" {
+        fail runtime.Invalid { why: "cannot connect a network to a container using host networking" }
+    }
+    let already = cfg.networks.contains(net.name) || cfg.network_name == net.name ||
+        (attachment_for_network(cfg, net.name) is .Some(_)) ||
+        (net.name == "bridge" && cfg.network == "bridge" && (cfg.network_name == "" || cfg.network_name == "bridge")) ||
+        (net.name != "bridge" && cfg.network == "none" && cfg.network_name == net.name)
+    if already {
+        sync_bridge_hosts(home)
+        return
+    }
+    let ip = allocate_network_ip(home, net) ?? fail runtime.Invalid { why: "no free IP address in network ${net.name}" }
+    let rootless = runtime.Linux.uid() != 0
+    let att = build_attachment(cfg, net, ip, rootless)?
+    let state = read_state(dir) ?? ContainerState {}
+    let live = state.status == "running" && state.pid > 0 && runtime.process_alive_id(state_process(state))
+    let attachable_live = if rootless { cfg.network == "bridge" } else { cfg.network != "host" }
+    if live && attachable_live {
+        live_attach_attachment(home, state.pid.to_i32(), att, rootless)?
+    }
+    cfg.attachments.push(att)
+    if !cfg.networks.contains(net.name) { cfg.networks.push(net.name.clone()) }
+    if cfg.network != "bridge" && cfg.network_name == "" && !builtin_network(net.name) {
+        cfg.network_name = net.name.clone()
+    }
+    save_config(dir, cfg)?
+    sync_bridge_hosts(home)
+}
+
+pub fn disconnect_network(home: str, network_query: str, container_name: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    validate_container_name(container_name)?
+    let guard = container_lock(home, container_name)?
+    defer std.os.close_quiet(move guard)
+    let net = find_network(home, network_query) ?? fail runtime.Invalid { why: "network $network_query not found" }
+    let dir = existing_container_dir(home, container_name)?
+    let cfg = read_config(dir)?
+    if attachment_for_network(cfg, net.name) is .Some(att) {
+        let state = read_state(dir) ?? ContainerState {}
+        let live = state.status == "running" && state.pid > 0 && runtime.process_alive_id(state_process(state))
+        let rootless = runtime.Linux.uid() != 0
+        let attachable_live = if rootless { cfg.network == "bridge" } else { cfg.network != "host" }
+        if live && attachable_live {
+            if !detach_attachment_live(home, att, rootless) {
+                fail runtime.Invalid { why: "failed to detach network ${net.name}" }
+            }
+        }
+        let kept_atts: Vec<NetworkAttachment> = []
+        for a in cfg.attachments { if a.network != net.name { kept_atts.push(a.clone()) } }
+        cfg.attachments = move kept_atts
+        let kept: Vec<str> = []
+        for n in cfg.networks { if n != net.name { kept.push(n.clone()) } }
+        cfg.networks = move kept
+        if cfg.network_name == net.name { cfg.network_name = "" }
+        save_config(dir, cfg)?
+        sync_bridge_hosts(home)
+        return
+    }
+    let kept: Vec<str> = []
+    for n in cfg.networks { if n != net.name { kept.push(n.clone()) } }
+    cfg.networks = move kept
+    if cfg.network_name == net.name { cfg.network_name = "" }
+    save_config(dir, cfg)?
+    sync_bridge_hosts(home)
+}

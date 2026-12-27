@@ -1,0 +1,269 @@
+namespace runtime
+
+fn open_proc(target: ProcessId, rel: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    open_cloexec_read("/proc/${target.pid}/$rel")?
+}
+
+fn exec_stage(target: ProcessId, cwd: str, argv: Vec<str>, env: Vec<str>, user: UserIds, cgroup: str)
+    -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs }
+    fails { Invalid, std.os.Errno, std.Malformed }
+{
+    if !process_alive_id(target) { fail Invalid { why: "container process is no longer running" } }
+    if cgroup != "" {
+        write_control("$cgroup/cgroup.procs", "${Linux.pid()}\n")?
+    }
+    // Open every namespace fd and the target root before joining the user
+    // namespace; after joining, /proc paths resolve in the container's view.
+    let user_fd = open_proc(target, "ns/user")?
+    let mnt_fd = open_proc(target, "ns/mnt")?
+    let uts_fd = open_proc(target, "ns/uts")?
+    let ipc_fd = open_proc(target, "ns/ipc")?
+    let net_fd = open_proc(target, "ns/net")?
+    let pid_fd = open_proc(target, "ns/pid")?
+    let root_fd = open_proc(target, "root")?
+    if !process_alive_id(target) {
+        let _ = Linux.close(user_fd)
+        let _ = Linux.close(mnt_fd)
+        let _ = Linux.close(uts_fd)
+        let _ = Linux.close(ipc_fd)
+        let _ = Linux.close(net_fd)
+        let _ = Linux.close(pid_fd)
+        let _ = Linux.close(root_fd)
+        fail Invalid { why: "container process changed during exec" }
+    }
+    // Rootful containers share the init user namespace; joining the current
+    // user namespace again returns EINVAL and can be skipped.
+    let _ = try {
+        let _ = Linux.setns(user_fd, 0x10000000)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != 22 { fail std.os.Errno { code } }
+            true
+        },
+    };
+    let _ = Linux.setns(mnt_fd, 0x00020000)?
+    let _ = Linux.setns(uts_fd, 0x04000000)?
+    let _ = Linux.setns(ipc_fd, 0x08000000)?
+    let _ = Linux.setns(net_fd, 0x40000000)?
+    let _ = Linux.setns(pid_fd, 0x20000000)?
+    let _ = Linux.close(user_fd)
+    let _ = Linux.close(mnt_fd)
+    let _ = Linux.close(uts_fd)
+    let _ = Linux.close(ipc_fd)
+    let _ = Linux.close(net_fd)
+    let _ = Linux.close(pid_fd)
+    // Joining a PID namespace only affects children, so fork once more.
+    let child = Linux.fork()?
+    if child != 0 { return reap(child)? }
+    let _ = Linux.fchdir(root_fd)?
+    let _ = Linux.close(root_fd)
+    provide { std.mem.Arena } {
+        let _ = Linux.chroot(c".")?
+        let _ = Linux.chdir(c"/")?
+        let _ = Linux.chdir(std.ffi.CStr.from_str(cwd)?)?
+    }
+    let _ = Linux.prctl(38, 1, 0, 0, 0)?
+    let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    drop_privileges(user)?
+    install_seccomp()?
+    set_signal_handlers([13, 1, 2, 3, 20], 0)
+    exec_process(argv, env)?
+    127
+}
+
+/// Fork an exec helper, optionally redirecting its stdout/stderr to `out_fd`,
+/// and return the helper's host PID without waiting.
+pub fn exec_in_io(target: ProcessId, ready_file: str, cwd: str, argv: Vec<str>, env: Vec<str>, user: UserIds, cgroup: str, in_fd: i32, out_fd: i32, tty_fd: i32) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+    fails { Invalid }
+{
+    if target.pid <= 0 || !process_alive_id(target) { fail Invalid { why: "container is not running" } }
+    if ready_file != "" {
+        let waited: u64 = 0
+        while !(std.sys.Fs.exists(ready_file) ?? false) {
+            if !process_alive_id(target) { fail Invalid { why: "container is not running" } }
+            if waited >= 10_000_000 { fail Invalid { why: "container is not ready" } }
+            let _ = std.sys.SleepSys.usleep(200)
+            waited += 200
+        }
+    }
+    if cwd == "" || !cwd.starts_with("/") { fail Invalid { why: "working directory must be absolute" } }
+    if argv.len() == 0 { fail Invalid { why: "no command specified" } }
+    if argv.len() >= 1024 { fail Invalid { why: "too many command arguments" } }
+    let stage = Linux.fork() ?? fail Invalid { why: "cannot fork exec helper" }
+    if stage == 0 {
+        if tty_fd >= 0 {
+            if !adopt_tty(tty_fd) { Linux.quit(126) }
+        } else {
+            if in_fd >= 0 {
+                let ok = try {
+                    let _ = Linux.dup2(in_fd, 0)?
+                    if in_fd > 2 { let _ = Linux.close(in_fd) }
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                };
+                if !ok { Linux.quit(126) }
+            }
+            if out_fd >= 0 {
+                let redirected = try {
+                    redirect_output(out_fd)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                };
+                if !redirected { Linux.quit(126) }
+            }
+        }
+        let code = try { exec_stage(target, cwd, argv, env, user, cgroup)? } catch {
+            Invalid { why } => { std.sys.Stdio.eprintln("husk: exec: $why"); 126i32 },
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("husk: exec failed: errno $code")
+                126i32
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("husk: exec failed: invalid string")
+                126i32
+            },
+        }
+        Linux.quit(code)
+    }
+    stage
+}
+
+/// Run a command inside a running container by joining its namespaces with
+/// setns. Returns the command's exit status (128 + signal when killed).
+pub fn exec_in(target: ProcessId, ready_file: str, cwd: str, argv: Vec<str>, env: Vec<str>, user: UserIds, cgroup: str) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.SleepSys }
+    fails { Invalid, std.os.Errno }
+{
+    let stage = exec_in_io(target, ready_file, cwd, argv, env, user, cgroup, -1, -1, -1)?
+    wait_process(stage)?
+}
+
+fn silence_stdio() -> bool needs { Linux, std.os.Libc } {
+    try {
+        let fd = std.os.open("/dev/null", std.os.O_WRONLY, 0)?
+        let raw = std.os.into_raw(move fd)
+        redirect_output(raw)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+fn run_command_impl(argv: Vec<str>, quiet: bool) -> i32
+    needs { Linux, std.os.Libc, std.sys.Stdio }
+{
+    if argv.len() == 0 || argv.len() >= 1024 { return 127 }
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { .. } => return 127,
+    }
+    if pid == 0 {
+        if quiet { let _ = silence_stdio() }
+        let code = try {
+            exec_process(argv, [])?
+            127i32
+        } catch {
+            Invalid { why } => { std.sys.Stdio.eprintln("husk: $why"); 126i32 },
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("husk: failed to run command: errno $code")
+                127i32
+            },
+            std.Malformed { .. } => 126i32,
+        }
+        Linux.quit(code)
+    }
+    reap(pid) ?? 127
+}
+
+/// Fork and exec a long-running host helper detached from the terminal, with
+/// stdin from /dev/null and stdout/stderr appended to `log_path`. Returns the
+/// helper's PID without waiting.
+pub fn spawn_background(argv: Vec<str>, log_path: str) -> i32
+    needs { Linux, std.os.Libc, std.sys.Stdio }
+    fails { Invalid, std.os.Errno }
+{
+    if argv.len() == 0 || argv.len() >= 1024 { fail Invalid { why: "no command specified" } }
+    let pid = Linux.fork()?
+    if pid == 0 {
+        let code = try {
+            detach_io(log_path)?
+            exec_process(argv, [])?
+            127i32
+        } catch {
+            Invalid { .. } => 127i32,
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("husk: failed to start helper: errno $code")
+                127i32
+            },
+            std.Malformed { .. } => 127i32,
+        }
+        Linux.quit(code)
+    }
+    pid
+}
+
+/// Run a host command (argv[0] absolute or on PATH) and return its exit status.
+/// stdout/stderr are inherited; failures to start return 127.
+pub fn run_command(argv: Vec<str>) -> i32
+    needs { Linux, std.os.Libc, std.sys.Stdio }
+{
+    run_command_impl(argv, false)
+}
+
+/// Like [[run_command]], with stdout and stderr sent to /dev/null.
+pub fn run_command_quiet(argv: Vec<str>) -> i32
+    needs { Linux, std.os.Libc, std.sys.Stdio }
+{
+    run_command_impl(argv, true)
+}
+
+/// Run a host command and capture its combined stdout/stderr as text.
+pub fn run_command_output(argv: Vec<str>) -> Option<str>
+    needs { Linux, std.os.Libc }
+{
+    if argv.len() == 0 || argv.len() >= 1024 { return .None }
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Linux.pair(1, 0x80001, 0, mut fds) ?? return .None
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { .. } => {
+            let _ = Linux.close(fds.read)
+            let _ = Linux.close(fds.write)
+            return .None
+        },
+    }
+    if pid == 0 {
+        let _ = Linux.close(fds.read)
+        let _ = Linux.dup2(fds.write, 1) ?? 0
+        let _ = Linux.dup2(fds.write, 2) ?? 0
+        if fds.write > 2 { let _ = Linux.close(fds.write) }
+        let code = try {
+            exec_process(argv, [])?
+            127i32
+        } catch {
+            Invalid { .. } => 126i32,
+            std.os.Errno { code } => 127i32,
+            std.Malformed { .. } => 126i32,
+        }
+        Linux.quit(code)
+        return .None
+    }
+    let _ = Linux.close(fds.write)
+    let raw: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let n = try { Linux.read(fds.read, mut buf)? } catch {
+            std.os.Errno { .. } => 0i64,
+        }
+        if n <= 0 { break }
+        let count = if n > 4096 { 4096u64 } else { n.to_u64() }
+        raw.push_bytes(buf[0..count])
+    }
+    let _ = Linux.close(fds.read)
+    let _ = reap(pid) ?? 0
+    if raw.len() == 0 { return .Some("") }
+    .Some(std.bytes.Bytes.from_vec(move raw).into_str_lossy())
+}

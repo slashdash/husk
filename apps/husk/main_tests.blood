@@ -1,0 +1,70 @@
+namespace husk
+
+test "run_args separates image and command after an optional double dash" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let a = run_args(["alpine:3.22", "--", "/bin/sh", "-c", "echo hi"])?
+        assert a.image == "alpine:3.22"
+        assert a.command.len() == 3 && a.command[0] == "/bin/sh" && a.command[2] == "echo hi"
+        let b = run_args(["alpine:3.22", "/bin/echo", "--", "arg"])?
+        assert b.command.len() == 3 && b.command[1] == "--" && b.command[2] == "arg"
+        let c = run_args(["-e", "A=B", "-w", "/tmp", "--hostname", "box", "img", "--", "/hello"])?
+        assert c.image == "img" && c.workdir == "/tmp" && c.hostname == "box"
+        assert c.env.len() == 1 && c.env[0] == "A=B"
+        assert c.command.len() == 1 && c.command[0] == "/hello"
+        let d = run_args(["img"])?
+        assert d.command.len() == 0 && d.hostname == "husk"
+        let e = run_args(["--name", "svc", "-d", "--pull", "img", "arg"])?
+        assert e.name == "svc" && e.detach && e.pull && e.command.len() == 1 && e.command[0] == "arg"
+        let f = run_args(["--name=svc2", "--workdir=/app", "img"])?
+        assert f.name == "svc2" && f.workdir == "/app"
+    }
+}
+
+test "run_args parses interactive tty flags" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let a = run_args(["--rm", "-it", "--name", "shell", "img", "/bin/sh"])?
+        assert a.tty && a.stdin_open && a.auto_remove && a.name == "shell"
+        let b = run_args(["-i", "-t", "img"])?
+        assert b.tty && b.stdin_open
+        let c = run_args(["--tty", "--interactive", "img"])?
+        assert c.tty && c.stdin_open
+    }
+}
+
+test "run_args parses labels and health flags" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let a = run_args(["--label", "app=web", "--label=tier=api", "--health-cmd", "/bin/true",
+            "--health-interval", "100ms", "--health-timeout=1s", "--health-retries", "2",
+            "--health-start-period", "50ms", "img"])?
+        assert (a.labels.get("app") ?? "") == "web"
+        assert (a.labels.get("tier") ?? "") == "api"
+        assert a.health_cmd == "/bin/true" && a.health_interval == "100ms"
+        assert a.health_timeout == "1s" && a.health_retries == "2" && a.health_start == "50ms"
+        let bad = try { let _ = run_args(["--label", "novalue", "img"])?; false } catch { oci.Invalid { .. } => true }
+        assert bad
+    }
+}
+
+test "event filter pairs build filters for the native events command" {
+    let filters = EventFilters {}
+    assert event_filter_add(mut filters, "type=container")
+    assert event_filter_add(mut filters, "event=start")
+    assert event_filter_add(mut filters, "label=app=web")
+    assert event_filter_add(mut filters, "container=svc")
+    assert !event_filter_add(mut filters, "bogus=x")
+    assert !event_filter_add(mut filters, "type=")
+    assert filters.types.len() == 1 && filters.types[0] == "container"
+    assert filters.actions[0] == "start"
+    assert filters.labels[0] == "app=web"
+    assert filters.containers[0] == "svc"
+}
+
+
+test "search result parser reads Docker Hub response shape" {
+    let raw = "{\"count\":2,\"results\":[{\"repo_name\":\"library/alpine\",\"short_description\":\"small\",\"star_count\":10000,\"is_official\":true,\"is_automated\":false},{\"repo_name\":\"me/app\",\"short_description\":\"mine\",\"star_count\":3,\"is_official\":false,\"is_automated\":true}]}"
+    let rows = parse_search_results(raw)
+    assert rows.len() == 2
+    assert rows[0].name == "library/alpine" && rows[0].stars == 10000 && rows[0].official && !rows[0].automated
+    assert rows[1].name == "me/app" && rows[1].description == "mine" && rows[1].automated
+    assert normalize_server("docker.io") == "https://index.docker.io/v1/"
+}

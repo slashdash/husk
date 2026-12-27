@@ -1,0 +1,335 @@
+namespace bpack
+
+const ACCEPT: str = "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json\r\n"
+
+struct Registry {
+    endpoint: str
+    repo: str
+    tag: str
+    actions: str
+    basic: str
+    token: str = ""
+}
+
+/// Accept cleartext only when the caller explicitly names a loopback port.
+pub fn registry_name(name: str) -> str fails { oci.Invalid } {
+    let text = std.text.strip_prefix(name, "http://") ?? name.clone()
+    let tag = image_name(text)?
+    if text == name { return tag }
+    if !tag.starts_with("127.0.0.1:") { fail oci.Invalid { why: "HTTPS registry required" } }
+    "http://$tag"
+}
+
+fn open_registry(name: str, authfile: str, actions: str) -> Registry needs { std.sys.Fs } fails { oci.Invalid, std.sys.IoError } {
+    let tag = registry_name(name)?
+    let text = std.text.strip_prefix(tag, "http://") ?? tag.clone()
+    let addr = text.split_once("/") ?? fail oci.Invalid { why: "bad registry" }
+    let host = if addr.before == "docker.io" { "registry-1.docker.io" } else { addr.before.clone() }
+    let scheme = if text == tag { "https" } else { "http" }
+    let spec = addr.after.split_once(":") ?? fail oci.Invalid { why: "missing tag" }
+    let basic = registry_auth(authfile, addr.before, spec.before)?
+    Registry { endpoint: "$scheme://$host", repo: spec.before.clone(), tag: spec.after.clone(), actions: actions.clone(), basic }
+}
+
+fn get_registry(mut r: Registry, kind: str, ref: str, cap: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid }
+{
+    let url = "${r.endpoint}/v2/${r.repo}/$kind/$ref"
+    let h = if kind == "manifests" { ACCEPT.clone() } else { "" }
+    let response = registry_request(mut r, .Get, url, h, .Empty, cap)?
+    if response.status != 200 { fail oci.Invalid { why: "$url: HTTP ${response.status}" } }
+    if kind == "manifests" { let _ = check_digest(response.headers, oci.digest(response.body.view_of()))? }
+    let http.ClientResponse { body, .. } = move response
+    body
+}
+
+const PULL_CHUNK: u64 = 4194304
+
+/// Stream a blob through ranged GET requests into a verified temp file. Returns
+/// false if the registry does not honor ranges, allowing the buffered fallback.
+fn fetch_blob_ranged(mut r: Registry, ws: Workspace, d: Blob, path: str) -> bool
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError }
+{
+    let temp_dir = temp_root(ws.temp) ?? return false
+    defer { let _ = try std.sys.Fs.remove_tree(temp_dir) }
+    let tmp = "$temp_dir/blob"
+    let fd = std.sys.Fs.open(tmp, .CreateNew) ?? return false
+    let url = "${r.endpoint}/v2/${r.repo}/blobs/sha256:${d.id}"
+    let h = std.crypto.Sha256.new()
+    let total: u64 = 0
+    let ok = true
+    while ok && total < d.size {
+        let want = if d.size - total > PULL_CHUNK { PULL_CHUNK } else { d.size - total }
+        let end = total + want - 1
+        let reply = try {
+            registry_request(mut r, .Get, url, "Range: bytes=$total-$end\r\n", .Empty, want + 8192)?
+        } catch {
+            oci.Invalid { .. } => { ok = false; break },
+        }
+        if reply.status == 206 {
+            if reply.body.len() != want { ok = false; break }
+            h.update(reply.body.view_of())
+            try { std.sys.Fs.write_all(fd, reply.body.view_of())? } catch { std.sys.IoError { .. } => { ok = false; break } }
+            total += want
+        } else if reply.status == 200 && total == 0 && d.size <= want && reply.body.len() == d.size {
+            h.update(reply.body.view_of())
+            try { std.sys.Fs.write_all(fd, reply.body.view_of())? } catch { std.sys.IoError { .. } => { ok = false; break } }
+            total = d.size
+        } else {
+            ok = false
+        }
+    }
+    let _ = try std.sys.Fs.close(fd)
+    if !ok || total != d.size { return false }
+    if std.enc.hex_32(h.finish()) != d.id { return false }
+    let renamed = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+    renamed
+}
+
+fn fetch_blob(mut r: Registry, ws: Workspace, d: Blob) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError, oci.Invalid } {
+    let path = blob_path(ws.cache, d.id)
+    if std.sys.Fs.exists(path)? {
+        let ok = try { verify_only(path, d)?; true } catch {
+            oci.Invalid { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return }
+    }
+    if d.size >= 1048576 && try { fetch_blob_ranged(mut r, ws, d, path)? } catch { std.sys.IoError { .. } => false } { return }
+    let bytes = get_registry(mut r, "blobs", "sha256:${d.id}", d.size + 8192)?
+    if bytes.len() != d.size || oci.digest(bytes.view_of()) != d.id { fail oci.Invalid { why: "blob checksum failed: ${d.id}" } }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// One transfer per distinct content digest. Only this work list is sorted:
+/// the manifest's order remains authoritative when applying layers.
+fn plan_downloads(manifest: std.json.Value) -> Vec<Blob> fails { oci.Invalid } {
+    let config = blob_info(field(manifest, "config")?)?
+    let layers = field(manifest, "layers")?
+    let sizes: Map<str, u64> = Map.new()
+    sizes.insert(config.id.clone(), config.size)
+    let work: Vec<Blob> = [move config]
+    let .List { items } = layers else { fail oci.Invalid { why: "invalid layers" } }
+    if items.len() > MAX_LAYERS { fail oci.Invalid { why: "too many image layers" } }
+    for i in 0..items.len() {
+        let d = blob_info(items.get(i))?
+        if sizes.get_view(d.id) is .Some(n) {
+            if n != d.size { fail oci.Invalid { why: "conflicting blob sizes: ${d.id}" } }
+            continue
+        }
+        sizes.insert(d.id.clone(), d.size)
+        work.push(move d)
+    }
+    let total: u64 = 0
+    for d in work {
+        if d.size > 1073741824 { fail oci.Invalid { why: "blob exceeds 1 GiB" } }
+        if d.size > DEFAULT_MAX_DOWNLOAD_BYTES - total { fail oci.Invalid { why: "image exceeds total size limit" } }
+        total += d.size
+    }
+    work.sort_by_key(|d: Blob| -> u64 { 1073741824 - d.size })
+    work
+}
+
+/// Limit both simultaneous HTTPS connections and advertised bytes in flight.
+/// A single oversized layer can still run, but only by itself.
+fn can_start(active: u64, bytes: u64, size: u64) -> bool {
+    active == 0 || (active < 6 && bytes + size <= 268435456)
+}
+
+fn pull_blobs(mut r: Registry, ws: Workspace, manifest: std.json.Value)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let work = plan_downloads(manifest)?
+    let active: Map<i32, u64> = Map.new()
+    let bytes: u64 = 0
+    let i: u64 = 0
+    let failed = false
+    // This phase has no other children. Workers inherit the authenticated
+    // registry and parsed trust roots, then publish verified blobs atomically.
+    while i < work.len() || active.len() > 0 {
+        if !failed && i < work.len() && can_start(active.len(), bytes, work[i].size) {
+            let pid = LinuxBuild.fork() ?? -1
+            if pid == 0 {
+                close_extra_fds(-1)
+                let status = try {
+                    fetch_blob(mut r, ws, work[i])?
+                    0i32
+                } catch {
+                    oci.Invalid { why } => { std.sys.Stdio.eprintln(why); 1i32 },
+                    std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); 1i32 },
+                }
+                LinuxBuild.quit(status)
+            }
+            if pid > 0 {
+                active.insert(pid, work[i].size)
+                bytes += work[i].size
+                i += 1
+                continue
+            }
+            // Process limits must not prevent a serial pull.
+            if active.len() == 0 {
+                fetch_blob(mut r, ws, work[i])?
+                i += 1
+                continue
+            }
+        }
+        if active.len() == 0 { break }
+        let (pid, status) = wait_exit(-1) ?? fail oci.Invalid { why: "cannot wait for registry workers" }
+        if active.remove(pid) is .Some(size) {
+            bytes -= size
+            if status != 0 { failed = true }
+        }
+    }
+    if failed { fail oci.Invalid { why: "registry transfer failed" } }
+}
+
+/// Walk platformless nested indexes as well as direct platform descriptors.
+/// Stack in reverse order so the first matching platform wins.
+fn queue_manifests(mut pending: Vec<Blob>, index: std.json.Value, arch: str) fails { oci.Invalid } {
+    let .List { items } = index else { fail oci.Invalid { why: "invalid manifest index" } }
+    if items.len() > MAX_INDEX_ENTRIES { fail oci.Invalid { why: "manifest index too large" } }
+    if pending.len() + items.len() > MAX_INDEX_ENTRIES * 4 { fail oci.Invalid { why: "nested manifest queue too large" } }
+    for i in 0..items.len() {
+        let row = items.get(items.len() - 1 - i)
+        if (try row.get("platform")) is .Ok(platform) {
+            if (string_field(platform, "os") ?? "") != "linux" ||
+                (string_field(platform, "architecture") ?? "") != arch { continue }
+        }
+        pending.push(blob_info(row)?)
+    }
+}
+
+fn local_manifest(dir: str, arch: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, oci.Invalid } {
+    let data = read_bounded("$dir/index.json", MAX_METADATA_BYTES)?
+    let index = json(data.view_of())?
+    let pending: Vec<Blob> = []
+    queue_manifests(mut pending, field(index, "manifests")?, arch)?
+    let depth: u64 = 0
+    while depth < 32 {
+        depth += 1
+        let d = pending.pop() ?? fail oci.Invalid { why: "no linux/$arch manifest" }
+        if d.size > MAX_METADATA_BYTES { fail oci.Invalid { why: "manifest exceeds size limit" } }
+        let raw = verified_limit(blob_path(dir, d.id), d, MAX_METADATA_BYTES)?
+        let manifest = json(raw.view_of())?
+        let children = manifest.get("manifests") ?? return manifest
+        queue_manifests(mut pending, children, arch)?
+    }
+    fail oci.Invalid { why: "nested manifest limit" }
+}
+
+fn base_manifest(job: Build, ws: Workspace, name: str, arch: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, LinuxAttrs, LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError, oci.Invalid } {
+    let chunks = name.split("@")
+    let tag = registry_name(chunks[0])?
+    let store_tag = if tag.starts_with("http://") {
+        image_name(std.text.strip_prefix(tag, "http://") ?? tag.clone())?
+    } else { tag.clone() }
+    let local = "${ws.store}/$store_tag"
+    if chunks.len() == 1 && !job.pull && std.sys.Fs.exists("$local/index.json")? {
+        let manifest = local_manifest(local, arch)?
+        let config = blob_info(field(manifest, "config")?)?
+        install_blob(ws, blob_path(local, config.id), blob_path(ws.cache, config.id), config)?
+        let layers = field(manifest, "layers")?
+        if layers is .List { items } {
+            if items.len() > MAX_LAYERS { fail oci.Invalid { why: "too many image layers" } }
+            let total: u64 = 0
+            for i in 0..items.len() {
+                let part = blob_info(items.get(i))?
+                if part.size > DEFAULT_MAX_DOWNLOAD_BYTES - total { fail oci.Invalid { why: "image exceeds total size limit" } }
+                total += part.size
+                install_blob(ws, blob_path(local, part.id), blob_path(ws.cache, part.id), part)?
+            }
+        }
+        return manifest
+    }
+    if chunks.len() > 2 { fail oci.Invalid { why: "invalid reference" } }
+    let ref_file = "${ws.cache}/refs/${sha("$name/$arch")}"
+    if !job.pull && std.sys.Fs.exists(ref_file)? {
+        let saved = read_bounded_text(ref_file, 128) ?? ""
+        if (try checked_id(saved)) is .Ok(id) {
+            let path = blob_path(ws.cache, id)
+            if std.sys.Fs.exists(path)? {
+                let bytes = read_bounded(path, MAX_METADATA_BYTES) ?? []
+                if oci.digest(bytes.view_of()) == id { return json(bytes.view_of())? }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("pulling $name")
+    let r = open_registry(tag, job.authfile, "pull")?
+    let target = if chunks.len() == 2 { "sha256:${checked_id(chunks[1])?}" } else { r.tag.clone() }
+    let pending: Vec<Blob> = []
+    let expected: Option<u64> = .None
+    for _ in 0..32 {
+        let bytes = get_registry(mut r, "manifests", target, 8388608)?
+        if expected is .Some(size) && size != bytes.len() { fail oci.Invalid { why: "manifest size mismatch" } }
+        let id = oci.digest(bytes.view_of())
+        if target.starts_with("sha256:") && target != "sha256:$id" { fail oci.Invalid { why: "manifest digest mismatch" } }
+        let manifest = json(bytes.view_of())?
+        if (try manifest.get("manifests")) is .Ok(idx) {
+            queue_manifests(mut pending, idx, arch)?
+            let d = pending.pop() ?? fail oci.Invalid { why: "no linux/$arch manifest" }
+            target = "sha256:${d.id}"
+            expected = .Some(d.size)
+            continue
+        }
+        std.sys.Fs.write(blob_path(ws.cache, id), bytes)?
+        pull_blobs(mut r, ws, manifest)?
+        std.sys.Fs.write(ref_file, std.bytes.of_str("sha256:$id"))?
+        return manifest
+    }
+    fail oci.Invalid { why: "nested manifest limit" }
+}
+
+fn base_image(job: Build, ws: Workspace, name: str, arch: str) -> Stage needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, LinuxAttrs, LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError, oci.Invalid } {
+    let stage = Stage { arch: arch.clone() }
+    if name == "scratch" {
+        stage.config.insert("Env", std.json.encode(oci.Options {}.env))
+        stage.config.insert("WorkingDir", "\"/\"")
+        return stage
+    }
+    let manifest = base_manifest(job, ws, name, stage.arch)?
+    let cfg = blob_info(field(manifest, "config")?)?
+    let raw = verified_limit(blob_path(ws.cache, cfg.id), cfg, MAX_CONFIG_BYTES)?
+    let root = json(raw.view_of())?
+    if string_field(root, "os")? != "linux" || string_field(root, "architecture")? != stage.arch {
+        fail oci.Invalid { why: "wrong base image platform" }
+    }
+    stage.config = object_fields(field(root, "config")?)?
+    if stage.config.contains("OnBuild") && (stage.config.get("OnBuild") ?? "null") != "null" &&
+        (stage.config.get("OnBuild") ?? "[]") != "[]" { fail oci.Invalid { why: "unsupported ONBUILD triggers" } }
+    // Legacy Docker bases may include container-creation settings in Config.
+    // Do not inherit the old image ID, I/O flags, or empty runtime fields.
+    let legacy: Vec<str> = ["Image", "Hostname", "Domainname", "AttachStdin", "AttachStdout",
+        "AttachStderr", "Tty", "OpenStdin", "StdinOnce", "OnBuild"]
+    for key in legacy { let _ = stage.config.remove(key) }
+    let optional: Vec<str> = ["Cmd", "Entrypoint", "User", "Volumes", "WorkingDir", "Env", "Shell"]
+    for key in optional {
+        let value = stage.config.get(key) ?? continue
+        if value == "null" || value == "\"\"" { let _ = stage.config.remove(key) }
+    }
+    if (try root.get("history")) is .Ok(history) {
+        if history is .List { items } {
+            for i in 0..items.len() { stage.history.push(std.json.encode(items.get(i))) }
+        }
+    }
+    let ids = field(field(root, "rootfs")?, "diff_ids")?
+    let layers = field(manifest, "layers")?
+    if layers is .List { items } {
+        if items.len() > MAX_LAYERS { fail oci.Invalid { why: "too many image layers" } }
+        if ids is .List { items: diffs } {
+            if diffs.len() != items.len() { fail oci.Invalid { why: "layer count mismatch" } }
+        } else { fail oci.Invalid { why: "invalid diff IDs" } }
+        for i in 0..items.len() {
+            let d = blob_info(items.get(i))?
+            let diff = ids.at(i) ?? fail oci.Invalid { why: "missing diff ID" }
+            if diff is .Str(v) { d.diff = checked_id(v)? } else { fail oci.Invalid { why: "bad diff ID" } }
+            if d.media == "application/vnd.docker.image.rootfs.diff.tar.gzip" { d.media = "$TAR_TYPE+gzip" }
+            if d.media == "application/vnd.docker.image.rootfs.diff.tar" { d.media = TAR_TYPE }
+            if d.media != TAR_TYPE && d.media != "$TAR_TYPE+gzip" { fail oci.Invalid { why: "unsupported layer: ${d.media}" } }
+            stage.layers.push(move d)
+        }
+    } else { fail oci.Invalid { why: "invalid layers" } }
+    stage
+}

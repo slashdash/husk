@@ -1,0 +1,135 @@
+namespace runtime
+
+fn open_append(path: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.o_nofollow(), 420)?
+    std.os.into_raw(move fd)
+}
+
+/// Open a private append-only output stream. Check the descriptor itself,
+/// including on restart/rotation, before writing or trusting its length.
+pub fn open_output_append(path: str) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 384)?
+    let meta = try { fd.fstat()? } catch {
+        std.os.Errno { code } => { std.os.close_quiet(move fd); fail std.os.Errno { code } },
+    }
+    if (std.sys.stat_mode(meta) & 0xf000) != 0x8000 || std.sys.stat_nlink(meta) != 1 {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    fd
+}
+
+fn rotate_log(path: str, max_files: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keep = if max_files == 0 { 1u64 } else if max_files > 1000 { 1000u64 } else { max_files }
+    // rename replaces the destination atomically; gaps are normal after prune.
+    let n = keep
+    while n > 1 {
+        try { std.sys.Fs.rename("$path.${n - 1}", "$path.$n")? } catch {
+            std.sys.IoError { kind, path: failed } => {
+                if kind != .NotFound { fail std.sys.IoError { kind, path: failed } }
+            },
+        }
+        n -= 1
+    }
+    std.sys.Fs.rename(path, "$path.1")?
+}
+
+fn open_log_append(path: str) -> (i32, u64) needs { std.os.Libc, std.sys.Fs } {
+    let file = open_output_append(path) ?? return (-1, 0)
+    let st = std.sys.Fs.stat_fd(file) ?? { std.os.close_quiet(move file); return (-1, 0) }
+    (std.os.into_raw(move file), st.len)
+}
+
+/// Relay pipe chunks into `path`, rotating to `<path>.1`..`<path>.N` whenever
+/// the current file reaches `max_bytes` (0 disables rotation). Runs until the
+/// write side of the pipe closes.
+fn rotating_relay(read_fd: i32, path: str, max_bytes: u64, max_files: u64) needs { Linux, std.os.Libc, std.sys.Fs } {
+    let (current_out, current_size) = open_log_append(path)
+    let buf: [u8; 8192] = [0; 8192]
+    loop {
+        let n = try { Linux.read(read_fd, mut buf)? } catch { std.os.Errno { .. } => break }
+        if n <= 0 { break }
+        if current_out < 0 {
+            continue
+        }
+        let total = n.to_u64()
+        let off: u64 = 0
+        while off < total {
+            if max_bytes > 0 && current_size >= max_bytes {
+                let _ = Linux.close(current_out)
+                current_out = -1
+                // On failure keep draining the pipe, but never grow a full file.
+                rotate_log(path, max_files) ?? break
+                let (next, size) = open_log_append(path)
+                if next < 0 { break }
+                if size >= max_bytes { let _ = Linux.close(next); break }
+                current_out = next
+                current_size = size
+            }
+            let limit: u64 = if max_bytes > 0 { max_bytes - current_size } else { total - off }
+            let remaining = total - off
+            let take = if remaining < limit { remaining } else { limit }
+            if take == 0 { break }
+            if !write_all_fd(current_out, buf[off..off + take]) {
+                let _ = Linux.close(current_out)
+                current_out = -1
+                break
+            }
+            off += take
+            current_size += take
+        }
+    }
+    if current_out >= 0 { let _ = Linux.close(current_out) }
+    let _ = Linux.close(read_fd)
+}
+
+/// Detach stdio like [[detach_io]], but stream stdout/stderr through a relay
+/// process that rotates `log_path` at `max_bytes` keeping `max_files` backups.
+pub fn detach_io_rotate_files(log_path: str, max_bytes: u64, max_files: u64)
+    needs { Linux, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno }
+{
+    let _ = Linux.setsid()?
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Linux.pair(1, 0x80001, 0, mut fds)?
+    let relay = Linux.fork()?
+    if relay == 0 {
+        let _ = Linux.close(fds.write)
+        let null_fd = try {
+            let f = std.os.open("/dev/null", std.os.O_RDWR, 0)?
+            std.os.into_raw(move f)
+        } catch {
+            std.os.Errno { .. } => -1,
+        }
+        if null_fd >= 0 {
+            let _ = Linux.dup2(null_fd, 0) ?? 0
+            let _ = Linux.dup2(null_fd, 1) ?? 0
+            let _ = Linux.dup2(null_fd, 2) ?? 0
+            if null_fd > 2 { let _ = Linux.close(null_fd) }
+        }
+        close_inherited_except(fds.read)
+        rotating_relay(fds.read, log_path, max_bytes, max_files)
+        Linux.quit(0)
+        return
+    }
+    let _ = Linux.close(fds.read)
+    let _ = Linux.dup2(fds.write, 1)?
+    let _ = Linux.dup2(fds.write, 2)?
+    if fds.write > 2 { let _ = Linux.close(fds.write) }
+    let zero = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+    let raw0 = std.os.into_raw(move zero)
+    let _ = Linux.dup2(raw0, 0)?
+    if raw0 > 2 { let _ = Linux.close(raw0) }
+}
+
+
+/// Compatibility wrapper keeping the historical one-backup rotation.
+pub fn detach_io_rotate(log_path: str, max_bytes: u64)
+    needs { Linux, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno }
+{
+    detach_io_rotate_files(log_path, max_bytes, 1)?
+}

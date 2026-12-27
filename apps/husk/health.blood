@@ -1,0 +1,165 @@
+namespace husk
+
+@derive(std.Json)
+pub struct HealthEntry {
+    pub start: str = ""
+    pub end: str = ""
+    pub exit_code: i64 = 0
+    pub output: str = ""
+}
+
+@derive(std.Json)
+pub struct HealthState {
+    pub status: str = "starting"
+    pub failing_streak: i64 = 0
+    pub log: Vec<HealthEntry> = []
+}
+
+pub fn health_path(dir: str) -> str {
+    "$dir/health.json"
+}
+
+pub fn health_output_path(dir: str) -> str {
+    "$dir/health.log"
+}
+
+pub fn read_health(dir: str) -> HealthState needs { std.sys.Fs } {
+    let text = read_text_bounded_optional(health_path(dir), MAX_METADATA_BYTES) ?? return HealthState {}
+    std.json.decode<HealthState>(text) ?? HealthState {}
+}
+
+pub fn save_health(dir: str, state: HealthState) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.write(health_path(dir), "${std.json.encode(state)}\n".into_bytes().into_vec())?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn health_enabled(config: ContainerConfig) -> bool {
+    config.health_cmd.len() > 0
+}
+
+fn health_still_running(target: runtime.ProcessId) -> bool needs { std.sys.Fs, runtime.Linux } {
+    runtime.process_alive_id(target)
+}
+
+fn health_sleep_ns(ns: u64, target: runtime.ProcessId) -> bool
+    needs { std.sys.Fs, std.sys.SleepSys, runtime.Linux }
+{
+    let waited: u64 = 0
+    while waited < ns {
+        if !health_still_running(target) { return false }
+        let step: u64 = if ns - waited > 20_000_000 { 20_000_000 } else { ns - waited }
+        let _ = std.sys.SleepSys.usleep((step / 1000).to_i32())
+        waited += step
+    }
+    health_still_running(target)
+}
+
+fn run_health_command(dir: str, config: ContainerConfig, target: runtime.ProcessId) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    let output_path = health_output_path(dir)
+    let raw_out = try {
+        let f = std.os.open(output_path, 0x241 | std.os.o_nofollow(), 420)?
+        std.os.into_raw(move f)
+    } catch {
+        std.os.Errno { .. } => -1,
+    }
+    let cwd = if config.cwd != "" { config.cwd.clone() } else { "/" }
+    let env = runtime.ensure_path(config.env)
+    let user = runtime.UserIds { uid: config.uid, gid: config.gid }
+    let cgroup = if has_config_limits(config) { cgroup_path(config.name) } else { "" }
+    let pid = runtime.exec_in_io(target, container_ready_file(dir), cwd, config.health_cmd, env, user, cgroup, -1, raw_out, -1) ?? 0
+    if raw_out >= 0 { let _ = runtime.Linux.close(raw_out) }
+    if pid <= 0 { return (126, "cannot start health command") }
+    let start = std.perf.now_ns()
+    let timeout = if config.health_timeout_ns > 0 { config.health_timeout_ns } else { 30_000_000_000 }
+    let code: i32 = 124
+    loop {
+        if runtime.try_wait_process(pid) is .Some(done) {
+            code = done
+            break
+        }
+        if std.perf.now_ns() - start >= timeout {
+            let _ = runtime.signal_process(pid, 9)
+            let _ = runtime.try_wait_process(pid)
+            code = 124
+            break
+        }
+        let _ = std.sys.SleepSys.usleep(10_000)
+    }
+    let text = read_text_bounded_optional(output_path, MAX_METADATA_BYTES) ?? ""
+    let trimmed = text.trim()
+    let output = if trimmed.len() > 1024 { trimmed[trimmed.len() - 1024..trimmed.len()].clone() } else { trimmed.clone() }
+    (code, output)
+}
+
+/// Runs in the forked health monitor child. Checks the container on the
+/// configured interval and updates health.json until the container exits.
+fn health_monitor_loop(home: str, dir: str, config: ContainerConfig, target: runtime.ProcessId)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let _ = try { runtime.detach_io("/dev/null")?; true } catch { std.os.Errno { .. } => false }
+    save_health(dir, HealthState {})
+    if config.health_start_ns > 0 && !health_sleep_ns(config.health_start_ns, target) { return }
+    let interval = if config.health_interval_ns > 0 { config.health_interval_ns } else { 30_000_000_000 }
+    let max_retries: i64 = if config.health_retries > 0 { config.health_retries.to_i64() } else { 3 }
+    loop {
+        if !health_still_running(target) { return }
+        let started_ns = std.time.wall_ns()
+        let (code, output) = run_health_command(dir, config, target)
+        if !health_still_running(target) { return }
+        let ended_ns = std.time.wall_ns()
+        let prev = read_health(dir)
+        let failing = if code == 0 { 0 } else { prev.failing_streak + 1 }
+        let status = if code == 0 {
+            "healthy"
+        } else if failing >= max_retries {
+            "unhealthy"
+        } else if prev.status == "healthy" {
+            "healthy"
+        } else if prev.status == "unhealthy" {
+            "unhealthy"
+        } else {
+            "starting"
+        }
+        let entries: Vec<HealthEntry> = []
+        let start_index = if prev.log.len() >= 10 { prev.log.len() - 9 } else { 0 }
+        for i in start_index..prev.log.len() { entries.push(prev.log[i].clone()) }
+        entries.push(HealthEntry {
+            start: std.time.format_rfc3339(std.time.Timestamp { ns: started_ns }),
+            end: std.time.format_rfc3339(std.time.Timestamp { ns: ended_ns }),
+            exit_code: code.to_i64(),
+            output: output.clone(),
+        })
+        let next = HealthState { status: status.clone(), failing_streak: failing, log: entries }
+        save_health(dir, next)
+        if status != prev.status {
+            let action = "health_status: $status"
+            emit_event(home, Event { kind: "container", action, id: config.name.clone(), attributes: container_attrs(config.name, config.image), labels: config.labels.clone() })
+        }
+        if !health_sleep_ns(interval, target) { return }
+    }
+}
+
+pub fn spawn_health_monitor(home: str, dir: str, config: ContainerConfig, target: runtime.ProcessId)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    if !health_enabled(config) { return }
+    let pid = try { runtime.fork_process()? } catch { std.os.Errno { .. } => return }
+    if pid == 0 {
+        health_monitor_loop(home, dir, config, target)
+        runtime.exit_process(0)
+    }
+}
+
+pub fn docker_health_json(dir: str) -> str needs { std.sys.Fs } {
+    let health = read_health(dir)
+    let entries: Vec<str> = []
+    let start_index = if health.log.len() > 10 { health.log.len() - 10 } else { 0 }
+    for i in start_index..health.log.len() {
+        let e = health.log[i]
+        entries.push("{\"Start\":${std.json.encode(e.start)},\"End\":${std.json.encode(e.end)},\"ExitCode\":${e.exit_code},\"Output\":${std.json.encode(e.output)}}")
+    }
+    "{\"Status\":${std.json.encode(health.status)},\"FailingStreak\":${health.failing_streak},\"Log\":[${std.text.join(entries, ",")}]}"
+}

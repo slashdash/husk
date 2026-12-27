@@ -1,0 +1,30 @@
+namespace husk
+
+test "resource limits parse memory, cpu, and pids" {
+    let l = parse_limits("64m", "0.5", "32")?
+    assert l.memory == 67108864 && l.cpu_quota == 50000 && l.pids == 32
+    let g = parse_limits("1g", "2", "100")?
+    assert g.memory == 1073741824 && g.cpu_quota == 200000 && g.pids == 100
+    let empty = parse_limits("", "", "")?
+    assert empty.memory == 0 && empty.cpu_quota == 0 && empty.pids == 0
+    assert (try parse_limits("0", "", "")) is .Err
+    assert (try parse_limits("", "0.001", "")) is .Err
+    assert (try parse_limits("", "abc", "")) is .Err
+    assert (try parse_limits("", "", "0")) is .Err
+}
+
+
+test "extended cgroup limits parse memory swap, cpu shares, cpuset, and io weight" {
+    let l = parse_limits_ext(LimitSpec { memory: "100m", cpus: "1", pids: "64", memory_swap: "200m", cpu_shares: "1024", cpuset_cpus: "0-1", cpuset_mems: "0", blkio_weight: "500" })?
+    assert l.memory == 104857600
+    assert l.memory_swap == 104857600
+    assert l.cpu_weight > 1 && l.cpu_weight < 10000
+    assert l.pids == 64
+    assert l.cpuset_cpus == "0-1" && l.cpuset_mems == "0"
+    assert l.io_weight > 1 && l.io_weight < 10000
+    let unlimited = parse_limits_ext(LimitSpec { memory_swap: "-1" })?
+    assert unlimited.memory_swap_max
+    assert (try parse_limits_ext(LimitSpec { memory: "100m", memory_swap: "50m" })) is .Err
+    assert (try parse_limits_ext(LimitSpec { cpu_shares: "1" })) is .Err
+    assert (try parse_limits_ext(LimitSpec { blkio_weight: "5" })) is .Err
+}

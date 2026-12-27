@@ -1,0 +1,290 @@
+namespace husk
+
+pub struct EventFilters {
+    pub types: Vec<str> = []
+    pub actions: Vec<str> = []
+    pub containers: Vec<str> = []
+    pub images: Vec<str> = []
+    pub volumes: Vec<str> = []
+    pub labels: Vec<str> = []
+}
+
+pub fn events_file(home: str) -> str {
+    "$home/events.jsonl"
+}
+
+fn collect_filter_values(source: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match source {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Str { value } => out.push(value.clone()),
+                    _ => (),
+                }
+            }
+        },
+        .Str { value } => out.push(value.clone()),
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                match values.get(i) {
+                    .Bool { value } => { if value { out.push(keys.get(i).clone()) } },
+                    _ => out.push(keys.get(i).clone()),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn parse_event_filters(raw: str) -> EventFilters {
+    let out = EventFilters {}
+    if raw == "" { return out }
+    let root = std.json.decode<std.json.Value>(raw) ?? return out
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = std.text.ascii_lower_str(keys.get(i))
+                let vals = collect_filter_values(values.get(i))
+                if key == "type" { out.types = vals }
+                else if key == "event" || key == "action" { out.actions = vals }
+                else if key == "container" { out.containers = vals }
+                else if key == "image" { out.images = vals }
+                else if key == "volume" { out.volumes = vals }
+                else if key == "label" || key == "labels" { out.labels = vals }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Add one CLI `--filter key=value` pair to an EventFilters set.
+pub fn event_filter_add(mut filters: EventFilters, raw: str) -> bool {
+    let pair = raw.trim().split_once("=") ?? return false
+    let key = std.text.ascii_lower_str(pair.before.trim())
+    let value = pair.after.trim()
+    if value == "" { return false }
+    if key == "type" { filters.types.push(value.clone()) }
+    else if key == "event" || key == "action" { filters.actions.push(value.clone()) }
+    else if key == "container" { filters.containers.push(value.clone()) }
+    else if key == "image" { filters.images.push(value.clone()) }
+    else if key == "volume" { filters.volumes.push(value.clone()) }
+    else if key == "label" || key == "labels" { filters.labels.push(value.clone()) }
+    else { return false }
+    true
+}
+
+pub fn event_matches(line: str, filters: EventFilters) -> bool {
+    let ev = std.json.decode<std.json.Value>(line) ?? return false
+    let kind = json_field_str(ev, "Type", "")
+    if filters.types.len() > 0 && !filters.types.contains(kind) { return false }
+    let action = json_field_str(ev, "Action", "")
+    if filters.actions.len() > 0 && !filters.actions.contains(action) { return false }
+    let actor = ev.get("Actor") ?? .Null
+    let id = json_field_str(actor, "ID", "")
+    let attributes = actor.get("Attributes") ?? .Null
+    let name = json_field_str(attributes, "name", "")
+    let image = json_field_str(attributes, "image", "")
+    if filters.containers.len() > 0 &&
+        !filters.containers.contains(id) && !filters.containers.contains(name) {
+        return false
+    }
+    if filters.images.len() > 0 && !filters.images.contains(image) { return false }
+    if filters.volumes.len() > 0 {
+        if kind != "volume" || (!filters.volumes.contains(id) && !filters.volumes.contains(name)) {
+            return false
+        }
+    }
+    if filters.labels.len() > 0 {
+        let labels_obj = ev.get("Labels") ?? .Null
+        let labels: Map<str, str> = Map.new()
+        match labels_obj {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    match values.get(i) {
+                        .Str { value } => labels.insert(keys.get(i).clone(), value.clone()),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+        for wanted in filters.labels {
+            let pair = wanted.split_once("=") ?? std.text.Pair { before: wanted.clone(), after: "" }
+            if wanted.contains("=") {
+                if (labels.get(pair.before) ?? "") != pair.after { return false }
+            } else if !labels.contains(pair.before) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn container_attrs(name: str, image: str) -> Vec<(str, str)> {
+    [("image", image.clone()), ("name", name.clone())]
+}
+
+pub fn volume_attrs(name: str) -> Vec<(str, str)> {
+    [("driver", "local"), ("name", name.clone())]
+}
+
+pub fn image_attrs(name: str) -> Vec<(str, str)> {
+    [("name", name.clone())]
+}
+
+pub struct Event {
+    pub kind: str = ""
+    pub action: str = ""
+    pub id: str = ""
+    pub attributes: Vec<(str, str)> = []
+    pub labels: Map<str, str> = Map.new()
+}
+
+/// Append one Docker-compatible event object to the daemon event log.
+pub fn emit_event(home: str, event: Event)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc }
+{
+    let kind = event.kind
+    let action = event.action
+    let id = event.id
+    let attributes = event.attributes
+    let ns = std.time.wall_ns()
+    let secs = if ns < 0 { 0 } else { ns / 1_000_000_000 }
+    let attrs: Vec<str> = []
+    for (key, value) in attributes {
+        attrs.push("${std.json.encode(key)}:${std.json.encode(value)}")
+    }
+    let line = "{\"Type\":${std.json.encode(kind)},\"Action\":${std.json.encode(action)},\"Actor\":{\"ID\":${std.json.encode(id)},\"Attributes\":{${std.text.join(attrs, ",")}}},\"scope\":\"local\",\"time\":$secs,\"timeNano\":$ns,\"Labels\":${std.json.encode(event.labels)}}\n"
+    let path = events_file(home)
+    let dir = std.path.parent(path) ?? ""
+    if dir != "" {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let fd = runtime.open_output_append(path) ?? return
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, line) ?? return
+}
+
+// Leave room for a full config's labels plus the event envelope. A partial
+// record can span both chunk and poll boundaries, including inside UTF-8.
+const MAX_EVENT_BYTES: u64 = 8388608
+
+struct EventCursor {
+    tail: TailCursor = TailCursor {}
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    skipping: bool = false
+}
+
+fn send_event_line(bytes: [u8], filters: EventFilters, since: i64, until: i64, fd: i32) -> bool
+    needs { std.sys.Stdio, runtime.Linux } fails { std.sys.IoError }
+{
+    if bytes.len() == 0 { return true }
+    let text = std.text.from_utf8_slice(bytes) ?? return true
+    if since != 0 || until != 0 {
+        let stamp = event_line_time_ns(text)
+        if (since != 0 && stamp < since) || (until != 0 && stamp > until) { return true }
+    }
+    if !event_matches(text, filters) { return true }
+    if fd >= 0 { return send_chunk_json(fd, text) }
+    line(text)?
+    true
+}
+
+fn drain_events(path: str, mut cursor: EventCursor, filters: EventFilters, since: i64, until: i64, fd: i32) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, runtime.Linux } fails { std.sys.IoError }
+{
+    let file = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind == .NotFound { return true }
+            fail std.sys.IoError { kind, path: failed }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let end = tail_limit(file, path, mut cursor.tail)?
+    if cursor.tail.offset == 0 {
+        cursor.pending.clear()
+        cursor.skipping = false
+    }
+    if cursor.tail.offset == end { return true }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    while tail_read(file, mut cursor.tail, end, mut chunk)? {
+        let view = chunk.view_of()
+        let start: u64 = 0
+        for i in 0..view.len() {
+            if view[i] != '\n' { continue }
+            if !cursor.skipping && cursor.pending.len() + (i - start) <= MAX_EVENT_BYTES {
+                if cursor.pending.len() == 0 {
+                    if !send_event_line(view[start..i], filters, since, until, fd)? { return false }
+                } else {
+                    cursor.pending.push_bytes(view[start..i])
+                    if !send_event_line(cursor.pending.view_of(), filters, since, until, fd)? { return false }
+                }
+            }
+            cursor.pending.clear()
+            cursor.skipping = false
+            start = i + 1
+        }
+        if !cursor.skipping {
+            if cursor.pending.len() + (view.len() - start) > MAX_EVENT_BYTES {
+                cursor.pending.clear()
+                cursor.skipping = true
+            } else {
+                cursor.pending.push_bytes(view[start..view.len()])
+            }
+        }
+    }
+    true
+}
+
+fn digits_after(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() {
+        let c = text.byte(end)
+        if c < '0' || c > '9' { break }
+        end += 1
+    }
+    if end == at { return 0 }
+    std.text.parse_u64(text[at..end]) ?? 0
+}
+
+/// Parse a Docker events since/until value: Unix seconds (optionally fractional)
+/// or RFC3339. Returns nanoseconds since the Unix epoch.
+pub fn parse_event_time_ns(raw: str) -> Option<i64> {
+    let text = raw.trim()
+    if text == "" { return .None }
+    if text.contains("T") {
+        try {
+            let t = std.time.parse_rfc3339(text)?
+            .Some(t.ns)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+    } else {
+        let dot = text.split_once(".") ?? std.text.Pair { before: text.clone(), after: "" }
+        let secs = std.text.parse_u64(dot.before) ?? return .None
+        let frac_text = dot.after.clone()
+        let padded = if frac_text.len() > 9 { frac_text[0..9].clone() } else { frac_text.clone() }
+        while padded.len() < 9 { padded.push("0") }
+        let frac: u64 = std.text.parse_u64(padded) ?? 0
+        .Some((secs * 1_000_000_000 + frac).to_i64())
+    }
+}
+
+pub fn event_line_time_ns(line: str) -> i64 {
+    let marker = "\"timeNano\":"
+    if std.text.find_sub_in(line, 0, line.len, marker) is .Some(at) {
+        let parsed = digits_after(line, at + marker.len)
+        if parsed > 0 { return parsed.to_i64() }
+    }
+    let time_marker = "\"time\":"
+    if std.text.find_sub_in(line, 0, line.len, time_marker) is .Some(at) {
+        let parsed = digits_after(line, at + time_marker.len)
+        return (parsed * 1_000_000_000).to_i64()
+    }
+    0
+}

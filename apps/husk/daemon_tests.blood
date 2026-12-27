@@ -1,0 +1,117 @@
+namespace husk
+
+fn test_http_request(text: str) -> Option<HttpRequest> needs { std.sys.Env, runtime.Linux } {
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = runtime.Linux.pair(1, 0x80001, 0, mut fds) ?? return .None
+    defer { let _ = runtime.Linux.close(fds.read) }
+    let sent = runtime.write_all_fd(fds.write, text)
+    let _ = runtime.Linux.close(fds.write)
+    if !sent { return .None }
+    read_request(fds.read)
+}
+
+test "daemon decodes chunk boundaries and rejects ambiguous HTTP framing" {
+    provide { std.sys.SystemEnv, runtime.Linux } {
+        let head = "POST /build HTTP/1.1\r\nHost: localhost\r\n"
+        assert test_http_request("POST /grpc HTTP/1.1\r\nHost: \r\nContent-Length: 0\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") is .Some(_)
+        assert test_http_request("${head}Host: \r\n\r\n") is .None
+        let chunked = "${head}Transfer-Encoding: chunked\r\n\r\n"
+        let payload = ""
+        for _ in 0..9000u64 { payload.push("x") }
+        let req = test_http_request("${chunked}2328\r\n$payload\r\n3\r\nend\r\n0\r\n\r\n") ?? fail runtime.Invalid { why: "missing decoded request" }
+        assert std.text.from_utf8_slice(req.body.view_of())? == "${payload}end"
+        let fixed = test_http_request("${head}Content-Length: 9000\r\n\r\n$payload") ?? fail runtime.Invalid { why: "missing fixed body" }
+        assert std.text.from_utf8_slice(fixed.body.view_of())? == payload
+        assert test_http_request("${head}Content-Length: 1\r\nContent-Length: 1\r\n\r\nx") is .None
+        assert test_http_request("${head}Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n") is .None
+        assert test_http_request("${chunked}3\r\nabc--0\r\n\r\n") is .None
+        assert test_http_request("${chunked}0\r\n") is .None
+        assert parse_hex("10000000000000000") is .None
+    }
+}
+
+test "exec records persist and round-trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-exec")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let id = generate_exec_id(base)?
+        let rec = ExecRecord {
+            id: id.clone(),
+            container: "c1",
+            argv: ["/bin/echo", "hi"],
+            env: ["A=1"],
+            cwd: "/app",
+            tty: false,
+            running: false,
+            exit_code: -1,
+        }
+        save_exec(base, rec)?
+        let got = read_exec(base, id)?
+        assert got.id == id && got.container == "c1"
+        assert got.argv.len() == 2 && got.argv[1] == "hi" && got.env[0] == "A=1"
+        assert got.cwd == "/app" && !got.running && got.exit_code == -1
+    }
+}
+
+test "build args decode JSON object" {
+    provide { std.sys.SystemEnv } {
+        let args = parse_buildargs("{\"A\":\"1\",\"B\":\"two\"}")?
+        assert args.len() == 2 && args[0] == "A=1" && args[1] == "B=two"
+        let bad = try {
+            let _ = parse_buildargs("[]")?
+            false
+        } catch {
+            runtime.Invalid { .. } => true,
+        }
+        assert bad
+    }
+}
+
+test "restart policies parse and reject invalid values" {
+    let (p1, m1) = parse_restart_policy("")?
+    assert p1 == "no" && m1 == 0
+    let (p2, m2) = parse_restart_policy("Always")?
+    assert p2 == "always" && m2 == 0
+    let (p3, m3) = parse_restart_policy("unless-stopped")?
+    assert p3 == "unless-stopped" && m3 == 0
+    let (p4, m4) = parse_restart_policy("on-failure")?
+    assert p4 == "on-failure" && m4 == 0
+    let (p5, m5) = parse_restart_policy("on-failure:3")?
+    assert p5 == "on-failure" && m5 == 3
+    let bad = try {
+        let _ = parse_restart_policy("bogus")?
+        false
+    } catch {
+        runtime.Invalid { .. } => true,
+    }
+    assert bad
+}
+
+test "event filters match object and array filter forms" {
+    let line = "{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{\"ID\":\"c1\",\"Attributes\":{\"image\":\"demo:local\",\"name\":\"c1\"}}}"
+    let obj = parse_event_filters("{\"type\":{\"container\":true},\"event\":[\"start\"]}")
+    assert event_matches(line, obj)
+    let miss = parse_event_filters("{\"event\":{\"stop\":true}}")
+    assert !event_matches(line, miss)
+    let con = parse_event_filters("{\"container\":[\"c1\"]}")
+    assert event_matches(line, con)
+    let img = parse_event_filters("{\"image\":[\"other\"]}")
+    assert !event_matches(line, img)
+}
+
+test "event timestamps parse seconds and RFC3339" {
+    assert (parse_event_time_ns("1700000000") ?? -1) == 1_700_000_000_000_000_000
+    assert (parse_event_time_ns("1700000000.5") ?? -1) == 1_700_000_000_500_000_000
+    assert (parse_event_time_ns("2024-01-01T00:00:00Z")) is .Some(_)
+    assert parse_event_time_ns("not-a-time") is .None
+    let line = "{\"time\":1700000000,\"timeNano\":1700000000123456789}"
+    assert event_line_time_ns(line) == 1_700_000_000_123_456_789
+}
+
+test "event filters match labels stored on events" {
+    let line = "{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{\"ID\":\"c1\",\"Attributes\":{\"name\":\"c1\"}},\"Labels\":{\"app\":\"web\",\"tier\":\"api\"}}"
+    assert event_matches(line, parse_event_filters("{\"label\":{\"app=web\":true}}"))
+    assert event_matches(line, parse_event_filters("{\"label\":[\"tier\"]}"))
+    assert !event_matches(line, parse_event_filters("{\"label\":[\"app=db\"]}"))
+    assert !event_matches(line, parse_event_filters("{\"label\":[\"missing\"]}"))
+}

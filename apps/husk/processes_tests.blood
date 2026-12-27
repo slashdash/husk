@@ -1,0 +1,18 @@
+namespace husk
+
+test "proc parser and namespace scan see the current process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, runtime.Linux } {
+        let pid = runtime.Linux.pid()
+        let sample = parse_proc(pid) ?? fail runtime.Invalid { why: "cannot parse self" }
+        assert sample.pid == pid
+        assert sample.comm != ""
+        assert sample.cmdline != ""
+        let list = container_pids(pid)
+        let saw_self = false
+        for p in list { if p.pid == pid { saw_self = true } }
+        assert saw_self
+        let top = top_json(pid)
+        assert top.starts_with("{\"Titles\":[\"UID\"")
+        assert top.contains("\"Processes\":[")
+    }
+}

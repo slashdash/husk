@@ -1,0 +1,159 @@
+namespace husk
+
+fn minimal_image_archive(layer: str, config: str) -> Vec<u8> fails { oci.Invalid } {
+    let out: Vec<u8> = []
+    oci.text(mut out, "config.json", config)? 
+    oci.text(mut out, "layer.tar", layer)?
+    let manifest = "[{\"Config\":\"config.json\",\"RepoTags\":[\"demo:local\"],\"Layers\":[\"layer.tar\"]}]"
+    oci.text(mut out, "manifest.json", manifest)?
+    oci.finish_tar(mut out)
+    out
+}
+
+test "image archive load imports a regular Docker archive" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-archive")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let src = "$base/image.tar"
+        let store = "$base/store"
+        std.sys.Fs.write(src, minimal_image_archive("layer", "{\"os\":\"linux\"}"))?
+        let tags = load_docker_image(store, src)?
+        assert tags.len() == 1 && tags[0] == "demo:local"
+        assert std.sys.Fs.exists("$store/docker.io/library/demo:local/index.json")?
+    }
+}
+
+test "image archive load rejects duplicate entries, traversal, and symlink sources" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-archive")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let store = "$base/store"
+        let duplicate = "$base/duplicate.tar"
+        let out: Vec<u8> = []
+        oci.text(mut out, "manifest.json", "[]")?
+        oci.text(mut out, "manifest.json", "[]")?
+        oci.finish_tar(mut out)
+        std.sys.Fs.write(duplicate, out)?
+        let dup = try { let _ = load_docker_image(store, duplicate)?; false } catch {
+            oci.Invalid { why } => why.contains("duplicate archive entry"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert dup
+        let traversal = "$base/traversal.tar"
+        let bad: Vec<u8> = []
+        oci.text(mut bad, "../escape", "no")?
+        oci.finish_tar(mut bad)
+        std.sys.Fs.write(traversal, bad)?
+        let escape = try { let _ = load_docker_image(store, traversal)?; false } catch {
+            oci.Invalid { why } => why.contains("malformed image archive"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert escape
+        let link = "$base/link.tar"
+        std.sys.Fs.write("$base/target.tar", minimal_image_archive("layer", "{}"))?
+        std.sys.Fs.symlink("$base/target.tar", link)?
+        let linked = try { let _ = load_docker_image(store, link)?; false } catch {
+            oci.Invalid { why } => why.contains("regular file"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert linked
+    }
+}
+
+test "build context extraction strips special mode bits and rejects traversal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, runtime.Linux } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-ctx")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/root"
+        std.sys.Fs.make_dir_all(root)?
+        let out: Vec<u8> = []
+        let body = "#!/bin/sh\n"
+        oci.header(mut out, oci.Entry { path: "script", size: body.len, mode: 2541 }, [])?
+        out.push_bytes(body.into_bytes())
+        oci.pad(mut out)
+        oci.finish_tar(mut out)
+        extract_build_context(root, out)?
+        let st = std.sys.Fs.stat("$root/script")?
+        assert (st.mode & 511) == 493
+        assert (st.mode & 6144) == 0
+        let bad: Vec<u8> = []
+        oci.text(mut bad, "../escape", "no")?
+        oci.finish_tar(mut bad)
+        let rejected = try { extract_build_context(root, bad)?; false } catch {
+            runtime.Invalid { why } => why.contains("invalid build context"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert rejected
+    }
+}
+
+test "both build archive readers reject duplicate names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, runtime.Linux } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "ctx-duplicate")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all("$base/legacy")?
+        std.sys.Fs.make_dir_all("$base/upload")?
+        let archive: Vec<u8> = []
+        oci.text(mut archive, "Dockerfile", "first")?
+        oci.text(mut archive, "Dockerfile", "second")?
+        oci.finish_tar(mut archive)
+        let accepted: Option<()> = try extract_build_context("$base/legacy", archive)
+        assert accepted is .None
+        std.sys.Fs.write("$base/context.tar", archive)?
+        assert !extract_build_context_file("$base/upload", "$base/context.tar")
+        assert std.sys.Fs.read_text("$base/upload/Dockerfile")? == "first"
+    }
+}
+
+test "image archive streams gzip layers through save and detects gzip on load" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, runtime.Linux } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-archive-gz")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let store = "$base/store"
+        let name = "docker.io/library/gz:local"
+        let dir = "$store/$name"
+        std.sys.Fs.make_dir_all("$dir/blobs/sha256")?
+        let opts = oci.Options { tag: name.clone() }
+        let layer = oci.pack(opts, [oci.File { path: "/f", data: std.bytes.of_str("hello"), mode: 420 }])?
+        let gz = std.compress.gzip.compress(layer.view_of())
+        let layer_id = oci.digest(gz.view_of())
+        let config = "{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:${oci.digest(layer.view_of())}\"]}}"
+        let config_bytes = config.clone().into_bytes().into_vec()
+        let config_id = oci.digest(config_bytes.view_of())
+        let manifest = "{\"schemaVersion\":2,\"mediaType\":\"$OCI_MANIFEST_TYPE\",\"config\":{\"mediaType\":\"$OCI_CONFIG_TYPE\",\"digest\":\"sha256:$config_id\",\"size\":${config_bytes.len()}},\"layers\":[{\"mediaType\":\"$OCI_GZIP_TYPE\",\"digest\":\"sha256:$layer_id\",\"size\":${gz.len()}}]}"
+        let manifest_bytes = manifest.into_bytes().into_vec()
+        let manifest_id = oci.digest(manifest_bytes.view_of())
+        std.sys.Fs.write("$dir/blobs/sha256/$layer_id", gz)?
+        std.sys.Fs.write("$dir/blobs/sha256/$config_id", config_bytes)?
+        std.sys.Fs.write("$dir/blobs/sha256/$manifest_id", manifest_bytes)?
+        std.sys.write_text("$dir/oci-layout", oci.LAYOUT)?
+        std.sys.write_text("$dir/index.json", oci.image_index(name, manifest_id, manifest_bytes.len()))?
+
+        let saved = "$base/saved.tar"
+        let save_name = name.clone()
+        save_docker_images(store, [save_name], ["gz:local"], saved)?
+        let loaded = load_docker_image("$base/loaded", saved)?
+        assert loaded.len() == 1 && loaded[0] == "gz:local"
+        let loaded_layer = std.sys.Fs.read("$base/loaded/$name/blobs/sha256/${oci.digest(layer.view_of())}")?
+        assert loaded_layer.view_of().len() == layer.len()
+        assert std.bytes.eq(loaded_layer.view_of(), layer.view_of())
+        assert std.sys.Fs.exists("$base/loaded/$name/blobs/sha256/$config_id")?
+
+        // Import a hand-built Docker archive whose layer is still gzip-compressed.
+        let arc: Vec<u8> = []
+        oci.text(mut arc, "config.json", config)?
+        oci.header(mut arc, oci.Entry { path: "layer.tar", size: gz.len() }, [])?
+        arc.push_bytes(gz.view_of())
+        oci.pad(mut arc)
+        let docker = "[{\"Config\":\"config.json\",\"RepoTags\":[\"gz2:local\"],\"Layers\":[\"layer.tar\"]}]"
+        oci.text(mut arc, "manifest.json", docker)?
+        oci.finish_tar(mut arc)
+        let raw = "$base/gz.tar"
+        std.sys.Fs.write(raw, arc)?
+        let tags = load_docker_image("$base/gzstore", raw)?
+        assert tags.len() == 1 && tags[0] == "gz2:local"
+        let stored_gz = std.sys.Fs.read("$base/gzstore/docker.io/library/gz2:local/blobs/sha256/$layer_id")?
+        assert stored_gz.view_of().len() == gz.len()
+        assert std.bytes.eq(stored_gz.view_of(), gz.view_of())
+    }
+}

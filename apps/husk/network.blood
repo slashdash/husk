@@ -1,0 +1,855 @@
+namespace husk
+
+const BRIDGE_NAME: str = "husk0"
+const BRIDGE_SUBNET: str = "10.88.0.0/16"
+const BRIDGE_GATEWAY: str = "10.88.0.1"
+
+const ROOTLESS_GUEST_ADDR: str = "10.0.2.100"
+pub const ROOTLESS_RESOLV: str = "nameserver 10.0.2.3\n"
+pub const ROOTLESS_RESOLV_V6: str = "nameserver 10.0.2.3\nnameserver fd00:2::3\n"
+pub const ROOTLESS_RESOLV_V6_SLIRP: str = "nameserver 10.0.2.3\nnameserver fd00::3\n"
+const ROOTLESS_GUEST_IP6: str = "fd00:2::100"
+const ROOTLESS_GATEWAY6: str = "fd00:2::2"
+const ROOTLESS_DNS6: str = "fd00:2::3"
+const ROOTLESS_PREFIX6: u8 = 64
+
+pub struct PortMap {
+    pub host_ip: str = "",
+    pub host: u64,
+    pub container: u64,
+    pub proto: str,
+}
+
+fn parse_port(spec: str) -> PortMap fails { runtime.Invalid } {
+    let text = spec.trim()
+    if text == "" { fail runtime.Invalid { why: "empty port mapping" } }
+    let split = text.split_once("/") ?? std.text.Pair { before: text.clone(), after: "tcp" }
+    let proto = std.text.ascii_lower_str(split.after)
+    if proto != "tcp" && proto != "udp" {
+        fail runtime.Invalid { why: "unsupported port protocol: ${split.after}" }
+    }
+    let host_ip = ""
+    let host_text = ""
+    let container_text = ""
+    if split.before.starts_with("[") {
+        let close = try { split.before.find("]")? } catch { std.NotFound { .. } => fail runtime.Invalid { why: "unterminated IPv6 host address: $spec" } }
+        host_ip = split.before[1..close].clone()
+        if runtime.ipv6_bytes(host_ip) is .None { fail runtime.Invalid { why: "invalid IPv6 host address: $host_ip" } }
+        if close + 1 >= split.before.len() || split.before.byte(close + 1) != ':' {
+            fail runtime.Invalid { why: "expected [IPv6]:HOST:CONTAINER port: $spec" }
+        }
+        let rest = split.before[close + 2..split.before.len()]
+        let pair = rest.split_once(":") ?? fail runtime.Invalid { why: "expected [IPv6]:HOST:CONTAINER port: $spec" }
+        host_text = pair.before.clone()
+        container_text = pair.after.clone()
+    } else {
+        let parts = split.before.split(":")
+        if parts.len() < 2 || parts.len() > 3 {
+            fail runtime.Invalid { why: "expected [HOST_IP:]HOST:CONTAINER port: $spec" }
+        }
+        if parts.len() == 3 {
+            host_ip = parts[0].clone()
+            if parse_ipv4(host_ip) is .None { fail runtime.Invalid { why: "invalid host IP: $host_ip" } }
+            host_text = parts[1].clone()
+            container_text = parts[2].clone()
+        } else {
+            host_text = parts[0].clone()
+            container_text = parts[1].clone()
+        }
+    }
+    let host = std.text.parse_u64(host_text) ?? fail runtime.Invalid { why: "invalid host port: $host_text" }
+    let container = std.text.parse_u64(container_text) ?? fail runtime.Invalid { why: "invalid container port: $container_text" }
+    if host < 1 || host > 65535 || container < 1 || container > 65535 {
+        fail runtime.Invalid { why: "port out of range: $spec" }
+    }
+    PortMap { host_ip, host, container, proto }
+}
+
+pub fn normalize_ports(specs: Vec<str>) -> Vec<str> fails { runtime.Invalid } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for spec in specs {
+        let m = parse_port(spec)?
+        let key = "${m.proto}:${m.host_ip}:${m.host}"
+        if !seen.insert(key) { fail runtime.Invalid { why: "duplicate host port: $spec" } }
+        if m.host_ip.contains(":") {
+            out.push("[${m.host_ip}]:${m.host}:${m.container}/${m.proto}")
+        } else if m.host_ip != "" {
+            out.push("${m.host_ip}:${m.host}:${m.container}/${m.proto}")
+        } else {
+            out.push("${m.host}:${m.container}/${m.proto}")
+        }
+    }
+    out
+}
+
+pub fn resolve_network(raw: str, root: bool) -> str fails { runtime.Invalid } {
+    let mode = if raw == "" {
+        if root { "bridge" } else { "none" }
+    } else {
+        raw.clone()
+    }
+    if mode != "none" && mode != "host" && mode != "bridge" {
+        fail runtime.Invalid { why: "unsupported network mode: $raw" }
+    }
+    mode
+}
+
+pub fn link_id(name: str) -> str {
+    let hash = oci.digest(name)
+    hash[0..8].clone()
+}
+
+pub fn allocate_ip(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, runtime.Invalid } {
+    let used: Set<str> = Set.new()
+    for name in list_containers(home)? {
+        let config = read_config(container_path(home, name)) ?? continue
+        if config.ip != "" { let _ = used.insert(config.ip.clone()) }
+    }
+    for third in 0..256u64 {
+        for fourth in 2..255u64 {
+            let ip = "10.88.$third.$fourth"
+            if !used.contains(ip) { return ip }
+        }
+    }
+    fail runtime.Invalid { why: "no free bridge IP addresses" }
+}
+
+fn find_program(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if dir == "" { continue }
+        let candidate = if dir == "/" { "/$name" } else { "$dir/$name" }
+        if std.sys.Fs.exists(candidate) ?? false { return candidate }
+    }
+    let dirs: Vec<str> = ["/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/"]
+    for dir in dirs {
+        let fallback = "$dir$name"
+        if std.sys.Fs.exists(fallback) ?? false { return fallback }
+    }
+    ""
+}
+
+pub fn rootless_backend() -> str needs { std.sys.Fs, std.sys.Env } {
+    if find_program("pasta") != "" { return "pasta" }
+    if find_program("slirp4netns") != "" { return "slirp4netns" }
+    ""
+}
+
+fn run_ok(argv: Vec<str>) -> bool needs { runtime.Linux, std.os.Libc, std.sys.Stdio } {
+    runtime.run_command(argv) == 0
+}
+
+fn run_quiet(argv: Vec<str>) -> bool needs { runtime.Linux, std.os.Libc, std.sys.Stdio } {
+    runtime.run_command_quiet(argv) == 0
+}
+
+fn run_req(argv: Vec<str>, what: str) needs { runtime.Linux, std.os.Libc, std.sys.Stdio } fails { runtime.Invalid } {
+    if !run_ok(argv) { fail runtime.Invalid { why: "network setup failed: $what" } }
+}
+
+fn write_sysctl(path: str, value: str) needs { std.os.Libc, std.sys.Stdio } {
+    let fd = try { std.os.open(path, std.os.O_WRONLY, 0)? } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("husk: warning: cannot open $path: errno $code")
+            return
+        },
+    }
+    defer std.os.close_quiet(move fd)
+    let _ = try {
+        std.os.write_all(fd, value)?
+    } catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("husk: warning: cannot write $path: errno $code"),
+    }
+}
+
+fn remove_path_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn write_pid_value(target: str, pid: i32) -> runtime.ProcessId needs { std.sys.Fs, std.os.Libc } fails { runtime.Invalid } {
+    let id = runtime.capture_process(pid)
+    let _ = try {
+        runtime.write_process_id_file(target, id)?
+    } catch {
+        std.sys.IoError { kind, path } => fail runtime.Invalid { why: "cannot write $path: $kind" },
+    };
+    id
+}
+
+fn wait_helper_pid(path: str, timeout_us: u64) -> Option<i32>
+    needs { std.sys.Fs, std.sys.SleepSys }
+{
+    let waited: u64 = 0
+    loop {
+        if try_read_pid(path) is .Some(pid) { return .Some(pid.to_i32()) }
+        if waited >= timeout_us { return .None }
+        let _ = std.sys.SleepSys.usleep(5000)
+        waited += 5000
+    }
+}
+
+fn wait_iface(container_pid: i32, iface: str, timeout_us: u64) -> bool
+    needs { std.sys.Fs, std.sys.SleepSys }
+{
+    let path = "/proc/$container_pid/net/dev"
+    let needle = "$iface:"
+    let waited: u64 = 0
+    loop {
+        if std.sys.Fs.exists(path) ?? false {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            if text.contains(needle) { return true }
+        }
+        if waited >= timeout_us { return false }
+        let _ = std.sys.SleepSys.usleep(5000)
+        waited += 5000
+    }
+}
+
+fn wait_path(path: str, timeout_us: u64) -> bool needs { std.sys.Fs, std.sys.SleepSys } {
+    let waited: u64 = 0
+    loop {
+        if std.sys.Fs.exists(path) ?? false { return true }
+        if waited >= timeout_us { return false }
+        let _ = std.sys.SleepSys.usleep(5000)
+        waited += 5000
+    }
+}
+
+fn stop_helper(helper: runtime.ProcessId) needs { std.sys.Fs, runtime.Linux, std.sys.SleepSys } {
+    if helper.pid <= 0 { return }
+    if !runtime.process_alive_id(helper) { return }
+    let _ = runtime.signal_process_id(helper, 15)
+    let waited: u64 = 0
+    loop {
+        let _ = runtime.try_wait_process(helper.pid)
+        if !runtime.process_alive_id(helper) { return }
+        if waited >= 500_000 { break }
+        let _ = std.sys.SleepSys.usleep(10_000)
+        waited += 10_000
+    }
+    let _ = runtime.signal_process_id(helper, 9)
+    for _ in 0..40 {
+        let _ = runtime.try_wait_process(helper.pid)
+        if !runtime.process_alive_id(helper) { return }
+        let _ = std.sys.SleepSys.usleep(5000)
+    }
+}
+
+fn slirp_add_hostfwd(sock_path: str, m: PortMap) -> bool needs { runtime.Linux } {
+    if sock_path.len() > 107 { return false }
+    let fd = try { runtime.Linux.socket(1, 1 | runtime.SOCK_CLOEXEC, 0)? } catch {
+        std.os.Errno { .. } => return false,
+    };
+    defer { let _ = runtime.Linux.close(fd) }
+    let addr = runtime.SockAddrUn { family: 1, path: [0; 108] }
+    for i in 0..sock_path.len() { addr.path[i] = sock_path.byte(i) }
+    let addr_len = (2 + sock_path.len() + 1).to_u32()
+    let connected = try {
+        runtime.Linux.connect_un(fd, addr, addr_len)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    };
+    if !connected { return false }
+    let bind_addr = if m.host_ip != "" { m.host_ip.clone() } else { "0.0.0.0" }
+    let request = "{\"execute\":\"add_hostfwd\",\"arguments\":{\"proto\":\"${m.proto}\",\"host_addr\":\"$bind_addr\",\"host_port\":${m.host},\"guest_port\":${m.container}}}\n"
+    let sent = try { runtime.Linux.write(fd, request)? } catch {
+        std.os.Errno { .. } => -1i64,
+    };
+    if sent != request.len().to_i64() { return false }
+    let buf: [u8; 512] = [0; 512]
+    let n = try { runtime.Linux.read(fd, mut buf)? } catch {
+        std.os.Errno { .. } => 0i64,
+    };
+    if n <= 0 { return false }
+    let count = if n > 512 { 512u64 } else { n.to_u64() }
+    let response = std.text.from_utf8_slice(buf[0..count]) ?? ""
+    !response.contains("\"error\"")
+}
+
+fn rootless_cidr_for(config: ContainerConfig) -> str {
+    if config.network_subnet != "" { config.network_subnet.clone() } else { "10.0.2.0/24" }
+}
+
+fn rootless_prefix_for(config: ContainerConfig) -> u8 {
+    if config.network_prefix != 0 { config.network_prefix } else { 24u8 }
+}
+
+pub fn resolv_nameservers(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let pair = line.split_once("#") ?? std.text.Pair { before: line.clone(), after: "" }
+        let words = pair.before.trim().split_whitespace()
+        if words.len() >= 2 && words[0] == "nameserver" {
+            let addr = words[1].trim()
+            if addr != "" && !out.contains(addr) { out.push(addr.clone()) }
+        }
+    }
+    out
+}
+
+fn dns_server_is_loopback(addr: str) -> bool {
+    addr.starts_with("127.") || addr == "::1" || addr == "localhost"
+}
+
+pub fn host_dns_upstream_servers() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let override = std.sys.Env.var("HUSK_DNS_UPSTREAM") ?? ""
+    if override.trim() != "" {
+        let out: Vec<str> = []
+        for item in override.split(",") {
+            let addr = item.trim()
+            if addr != "" && !out.contains(addr) { out.push(addr.clone()) }
+        }
+        if out.len() > 0 { return out }
+    }
+    let paths: Vec<str> = ["/run/systemd/resolve/resolv.conf", "/var/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"]
+    for path in paths {
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let non_loop: Vec<str> = []
+        for addr in resolv_nameservers(text) {
+            if !dns_server_is_loopback(addr) && !non_loop.contains(addr) { non_loop.push(addr.clone()) }
+        }
+        if non_loop.len() > 0 { return non_loop }
+    }
+    []
+}
+
+pub fn rootless_resolv_conf_for(backend: str, config: ContainerConfig) -> str {
+    if config.ip6 == "" { return ROOTLESS_RESOLV.clone() }
+    if backend == "slirp4netns" { ROOTLESS_RESOLV_V6_SLIRP.clone() } else { ROOTLESS_RESOLV_V6.clone() }
+}
+
+
+pub fn rootless_network_start(dir: str, config: ContainerConfig, container_pid: i32)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid }
+{
+    let backend = rootless_backend()
+    if backend == "" {
+        fail runtime.Invalid { why: "rootless bridge networking requires pasta (passt) or slirp4netns" }
+    }
+    let pidfile = container_network_pidfile(dir)
+    let logfile = container_network_log(dir)
+    let shared = config.network_name != ""
+    let v6 = config.ip6 != ""
+    let cidr = if shared { "10.0.2.0/24" } else { rootless_cidr_for(config) }
+    let (a, b, c, _d, _prefix) = parse_cidr(cidr) ?? fail runtime.Invalid { why: "unsupported rootless network subnet: $cidr" }
+    let base = "$a.$b.$c"
+    let guest_ip = if !shared && config.ip != "" { config.ip.clone() } else { "$base.100" }
+    let gateway = "$base.2"
+    let dns = "$base.3"
+    let prefix = if shared { 24u8 } else { rootless_prefix_for(config) }
+    if backend == "pasta" {
+        let program = find_program("pasta")
+        let iface = if shared { "eth1" } else { "eth0" }
+        let argv: Vec<str> = [program.clone(), "--config-net", "--dns-forward", dns.clone(),
+            "-a", "$guest_ip/$prefix", "-g", gateway.clone(), "-I", iface]
+        if v6 {
+            argv.push("-a"); argv.push("$ROOTLESS_GUEST_IP6/$ROOTLESS_PREFIX6")
+            argv.push("-g"); argv.push(ROOTLESS_GATEWAY6.clone())
+            argv.push("--dns-forward"); argv.push(ROOTLESS_DNS6.clone())
+        }
+        let has_tcp = false
+        let has_udp = false
+        for spec in config.ports {
+            let m = parse_port(spec) ?? fail runtime.Invalid { why: "invalid port mapping: $spec" }
+            if m.proto == "tcp" {
+                has_tcp = true
+                argv.push("-t")
+                argv.push(if m.host_ip != "" { "${m.host_ip}/${m.host}:${m.container}" } else { "${m.host}:${m.container}" })
+            } else {
+                has_udp = true
+                argv.push("-u")
+                argv.push(if m.host_ip != "" { "${m.host_ip}/${m.host}:${m.container}" } else { "${m.host}:${m.container}" })
+            }
+        }
+        if !has_tcp { argv.push("-t"); argv.push("none") }
+        if !has_udp { argv.push("-u"); argv.push("none") }
+        argv.push("-P"); argv.push(pidfile.clone())
+        argv.push("-l"); argv.push(logfile.clone())
+        argv.push("$container_pid")
+        let code = runtime.run_command_quiet(argv)
+        if code != 0 { fail runtime.Invalid { why: "pasta failed to configure rootless networking" } }
+        let pid = wait_helper_pid(pidfile, 2_000_000) ?? fail runtime.Invalid { why: "pasta did not start" }
+        let helper = write_pid_value(pidfile, pid)?
+        if !wait_iface(container_pid, "eth0", 2_000_000) {
+            stop_helper(helper)
+            fail runtime.Invalid { why: "pasta did not configure the container network" }
+        }
+        return
+    }
+    let program = find_program("slirp4netns")
+    let sock = container_network_socket(dir)
+    let _ = remove_path_quiet(sock)
+    let argv: Vec<str> = [program.clone(), "--configure", "--mtu=65520", "--cidr=$cidr", "--api-socket", sock.clone()]
+    if v6 { argv.push("--enable-ipv6") }
+    argv.push("$container_pid")
+    argv.push("tap0")
+    let pid = try {
+        runtime.spawn_background(argv, logfile)?
+    } catch {
+        runtime.Invalid { why } => fail runtime.Invalid { why: why.clone() },
+        std.os.Errno { code } => fail runtime.Invalid { why: "cannot start slirp4netns: errno $code" },
+    };
+    let helper = write_pid_value(pidfile, pid)?
+    if !wait_iface(container_pid, "tap0", 2_000_000) || !wait_path(sock, 2_000_000) {
+        stop_helper(helper)
+        fail runtime.Invalid { why: "slirp4netns did not configure the container network" }
+    }
+    for spec in config.ports {
+        let m = parse_port(spec) ?? fail runtime.Invalid { why: "invalid port mapping: $spec" }
+        if m.host_ip.contains(":") {
+            stop_helper(helper)
+            fail runtime.Invalid { why: "IPv6 host port binding requires pasta (passt)" }
+        }
+        if !slirp_add_hostfwd(sock, m) {
+            stop_helper(helper)
+            fail runtime.Invalid { why: "failed to publish port $spec" }
+        }
+    }
+}
+
+pub fn rootless_network_cleanup(dir: str)
+    needs { std.sys.Fs, std.sys.SleepSys, runtime.Linux }
+{
+    let pidfile = container_network_pidfile(dir)
+    if runtime.read_process_file(pidfile) is .Some(helper) { stop_helper(helper) }
+    runtime.remove_process_files(pidfile)
+    let _ = remove_path_quiet(container_network_socket(dir))
+    let _ = remove_path_quiet(container_network_gate(dir))
+}
+
+fn restore_rules_lines(lines: Vec<str>) -> str {
+    let nat: Vec<str> = []
+    let filter: Vec<str> = []
+    for line in lines {
+        if line.contains("POSTROUTING") || line.contains("PREROUTING") || line.contains("OUTPUT") {
+            nat.push(line.clone())
+        } else {
+            filter.push(line.clone())
+        }
+    }
+    let out = ""
+    if nat.len() > 0 {
+        out.push("*nat\n")
+        for line in nat { out.push("$line\n") }
+        out.push("COMMIT\n")
+    }
+    if filter.len() > 0 {
+        out.push("*filter\n")
+        for line in filter { out.push("$line\n") }
+        out.push("COMMIT\n")
+    }
+    out
+}
+
+fn port_rules_action(id: str, ip: str, ports: Vec<PortMap>, action: str) -> str {
+    let comment = "husk-$id"
+    let lines: Vec<str> = []
+    for m in ports {
+        let dst_match = if m.host_ip != "" { "-d ${m.host_ip} " } else { "" }
+        lines.push("$action PREROUTING ${dst_match}-p ${m.proto} --dport ${m.host} -m comment --comment $comment -j DNAT --to-destination $ip:${m.container}")
+        lines.push("$action OUTPUT ${dst_match}-p ${m.proto} --dport ${m.host} -m comment --comment $comment -j DNAT --to-destination $ip:${m.container}")
+        lines.push("$action FORWARD -p ${m.proto} -d $ip --dport ${m.container} -m comment --comment $comment -j ACCEPT")
+    }
+    restore_rules_lines(lines)
+}
+
+fn bridge_nat_comment(subnet: str) -> str {
+    "husk-bridge-nat-$subnet"
+}
+
+fn bridge_forward_comment(direction: str, bridge: str) -> str {
+    "husk-bridge-$direction-$bridge"
+}
+
+fn bridge_rules_action(bridge: str, subnet: str, action: str) -> str {
+    let nat_comment = bridge_nat_comment(subnet)
+    let in_comment = bridge_forward_comment("in", bridge)
+    let out_comment = bridge_forward_comment("out", bridge)
+    let lines: Vec<str> = [
+        "$action POSTROUTING -s $subnet -m comment --comment $nat_comment -j MASQUERADE",
+        "$action FORWARD -i $bridge -m comment --comment $in_comment -j ACCEPT",
+        "$action FORWARD -o $bridge -m comment --comment $out_comment -j ACCEPT",
+    ]
+    restore_rules_lines(lines)
+}
+
+pub fn iptables_version_uses_nft(text: str) -> bool {
+    text.contains("nf_tables") || text.contains("nft")
+}
+
+fn iptables_uses_nft(ipt: str) -> bool needs { std.sys.Fs, std.os.Libc, runtime.Linux } {
+    if runtime.run_command_output([ipt.clone(), "--version"]) is .Some(text) {
+        return iptables_version_uses_nft(text)
+    }
+    let resolved = try { std.sys.Fs.resolve(ipt)? } catch {
+        std.sys.IoError { .. } => ipt.clone(),
+    }
+    iptables_version_uses_nft("$ipt $resolved")
+}
+
+struct RuleProbe {
+    nft: bool = false
+    table: str = ""
+    chain: str = ""
+    comment: str = ""
+    check: Vec<str> = [],
+}
+
+fn bridge_rule_present(probe: RuleProbe) -> bool
+    needs { runtime.Linux, std.os.Libc, std.sys.Stdio }
+{
+    if probe.nft {
+        return runtime.nft_rule_comment_exists(2, probe.table, probe.chain, probe.comment)
+    }
+    run_quiet(probe.check)
+}
+
+fn apply_rules_restore(program: str, dir: str, move rules: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux }
+{
+    if program == "" || rules == "" { return false }
+    let path = "$dir/iptables.rules"
+    let written = try {
+        std.sys.Fs.write(path, rules.into_bytes().into_vec())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written { return false }
+    let ok = run_quiet([program.clone(), "--noflush", path.clone()])
+    let _ = remove_path_quiet(path)
+    ok
+}
+
+struct BridgeSpec {
+    ipt: str = ""
+    restore: str = ""
+    dir: str = ""
+    bridge: str = ""
+    subnet: str = ""
+    gateway: str = ""
+    gateway6: str = ""
+    prefix: u8 = 16,
+}
+
+fn delete_bridge_rules(spec: BridgeSpec)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux }
+{
+    let nat_comment = bridge_nat_comment(spec.subnet)
+    let in_comment = bridge_forward_comment("in", spec.bridge)
+    let out_comment = bridge_forward_comment("out", spec.bridge)
+    if spec.ipt != "" && iptables_uses_nft(spec.ipt) {
+        if runtime.nft_delete_bridge_rules(nat_comment, in_comment, out_comment) { return }
+    }
+    let batched = apply_rules_restore(find_program("iptables-restore"), spec.dir, bridge_rules_action(spec.bridge, spec.subnet, "-D"))
+    if !batched {
+        let nat_comment = bridge_nat_comment(spec.subnet)
+        let in_comment = bridge_forward_comment("in", spec.bridge)
+        let out_comment = bridge_forward_comment("out", spec.bridge)
+        let _ = run_quiet([spec.ipt.clone(), "-w", "5", "-t", "nat", "-D", "POSTROUTING", "-s", spec.subnet.clone(), "-m", "comment", "--comment", nat_comment, "-j", "MASQUERADE"])
+        let _ = run_quiet([spec.ipt.clone(), "-w", "5", "-D", "FORWARD", "-i", spec.bridge.clone(), "-m", "comment", "--comment", in_comment, "-j", "ACCEPT"])
+        let _ = run_quiet([spec.ipt.clone(), "-w", "5", "-D", "FORWARD", "-o", spec.bridge.clone(), "-m", "comment", "--comment", out_comment, "-j", "ACCEPT"])
+    }
+}
+
+fn ensure_bridge(spec: BridgeSpec)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux }
+    fails { runtime.Invalid }
+{
+    let ipt = spec.ipt
+    let restore = spec.restore
+    let dir = spec.dir
+    let bridge = spec.bridge
+    let subnet = spec.subnet
+    let gateway = spec.gateway
+    let prefix = spec.prefix
+    if !runtime.link_exists(bridge) {
+        runtime.create_bridge(bridge)?
+        runtime.add_addr(bridge, gateway, prefix)?
+    }
+    if spec.gateway6 != "" {
+        let _ = try { runtime.add_addr6(bridge, spec.gateway6, 64)?; true } catch { runtime.Invalid { .. } => false }
+        write_sysctl("/proc/sys/net/ipv6/conf/all/forwarding", "1\n")
+    }
+    runtime.set_link_up(bridge)?
+    write_sysctl("/proc/sys/net/ipv4/ip_forward", "1\n")
+    write_sysctl("/proc/sys/net/ipv4/conf/all/route_localnet", "1\n")
+    write_sysctl("/proc/sys/net/ipv4/conf/$bridge/route_localnet", "1\n")
+    let nft_probe = iptables_uses_nft(ipt)
+    let nat_comment = bridge_nat_comment(subnet)
+    let in_comment = bridge_forward_comment("in", bridge)
+    let out_comment = bridge_forward_comment("out", bridge)
+    if nft_probe {
+        if runtime.nft_add_bridge_rules(runtime.NftBridgeRules { bridge: bridge.clone(), subnet: subnet.clone(), nat_comment: nat_comment.clone(), in_comment: in_comment.clone(), out_comment: out_comment.clone() }) { return }
+    }
+    let nat_check: Vec<str> = [ipt.clone(), "-w", "5", "-t", "nat", "-C", "POSTROUTING", "-s", subnet.clone(), "-m", "comment", "--comment", nat_comment.clone(), "-j", "MASQUERADE"]
+    let missing_nat = !bridge_rule_present(RuleProbe { nft: nft_probe, table: "nat", chain: "POSTROUTING", comment: nat_comment.clone(), check: nat_check })
+    let in_check: Vec<str> = [ipt.clone(), "-w", "5", "-C", "FORWARD", "-i", bridge.clone(), "-m", "comment", "--comment", in_comment.clone(), "-j", "ACCEPT"]
+    let missing_in = !bridge_rule_present(RuleProbe { nft: nft_probe, table: "filter", chain: "FORWARD", comment: in_comment.clone(), check: in_check })
+    let out_check: Vec<str> = [ipt.clone(), "-w", "5", "-C", "FORWARD", "-o", bridge.clone(), "-m", "comment", "--comment", out_comment.clone(), "-j", "ACCEPT"]
+    let missing_out = !bridge_rule_present(RuleProbe { nft: nft_probe, table: "filter", chain: "FORWARD", comment: out_comment.clone(), check: out_check })
+    if missing_nat || missing_in || missing_out {
+        let lines: Vec<str> = []
+        if missing_nat { lines.push("-A POSTROUTING -s $subnet -m comment --comment $nat_comment -j MASQUERADE") }
+        if missing_in { lines.push("-A FORWARD -i $bridge -m comment --comment $in_comment -j ACCEPT") }
+        if missing_out { lines.push("-A FORWARD -o $bridge -m comment --comment $out_comment -j ACCEPT") }
+        let batched = apply_rules_restore(restore, dir, restore_rules_lines(lines))
+        if !batched {
+            if missing_nat {
+                run_req([ipt.clone(), "-w", "5", "-t", "nat", "-A", "POSTROUTING", "-s", subnet.clone(), "-m", "comment", "--comment", nat_comment, "-j", "MASQUERADE"], "enable bridge NAT")?
+            }
+            if missing_in {
+                run_req([ipt.clone(), "-w", "5", "-A", "FORWARD", "-i", bridge.clone(), "-m", "comment", "--comment", in_comment, "-j", "ACCEPT"], "allow bridge forwarding")?
+            }
+            if missing_out {
+                run_req([ipt.clone(), "-w", "5", "-A", "FORWARD", "-o", bridge.clone(), "-m", "comment", "--comment", out_comment, "-j", "ACCEPT"], "allow bridge forwarding")?
+            }
+        }
+    }
+}
+
+fn rule_run(argv: Vec<str>, quiet: bool) -> bool
+    needs { runtime.Linux, std.os.Libc, std.sys.Stdio }
+{
+    if quiet { run_quiet(argv) } else { run_ok(argv) }
+}
+
+fn apply_port_rules(ipt: str, id: str, ip: str, m: PortMap, action: str) -> bool
+    needs { runtime.Linux, std.os.Libc, std.sys.Stdio }
+{
+    let quiet = action == "-D"
+    let comment = "husk-$id"
+    let nat_pre: Vec<str> = [ipt.clone(), "-w", "5", "-t", "nat", action.clone(), "PREROUTING"]
+    if m.host_ip != "" { nat_pre.push("-d"); nat_pre.push(m.host_ip.clone()) }
+    nat_pre.push("-p"); nat_pre.push(m.proto.clone()); nat_pre.push("--dport"); nat_pre.push("${m.host}")
+    nat_pre.push("-m"); nat_pre.push("comment"); nat_pre.push("--comment"); nat_pre.push(comment.clone())
+    nat_pre.push("-j"); nat_pre.push("DNAT"); nat_pre.push("--to-destination"); nat_pre.push("$ip:${m.container}")
+    if !rule_run(nat_pre, quiet) { return false }
+    let nat_out: Vec<str> = [ipt.clone(), "-w", "5", "-t", "nat", action.clone(), "OUTPUT"]
+    if m.host_ip != "" { nat_out.push("-d"); nat_out.push(m.host_ip.clone()) }
+    nat_out.push("-p"); nat_out.push(m.proto.clone()); nat_out.push("--dport"); nat_out.push("${m.host}")
+    nat_out.push("-m"); nat_out.push("comment"); nat_out.push("--comment"); nat_out.push(comment.clone())
+    nat_out.push("-j"); nat_out.push("DNAT"); nat_out.push("--to-destination"); nat_out.push("$ip:${m.container}")
+    if !rule_run(nat_out, quiet) { return false }
+    let fwd: Vec<str> = [ipt.clone(), "-w", "5", action.clone(), "FORWARD", "-p", m.proto.clone(), "-d", ip.clone(), "--dport", "${m.container}", "-m", "comment", "--comment", comment, "-j", "ACCEPT"]
+    rule_run(fwd, quiet)
+}
+
+pub fn network_setup(dir: str, config: ContainerConfig)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid }
+{
+    if config.network != "bridge" { return }
+    try {
+        let ipt = find_program("iptables")
+        if ipt == "" { fail runtime.Invalid { why: "bridge networking requires iptables" } }
+        if config.ip == "" { fail runtime.Invalid { why: "container has no bridge IP address" } }
+        let restore = find_program("iptables-restore")
+        let bridge = if config.network_bridge != "" { config.network_bridge.clone() } else { BRIDGE_NAME.clone() }
+        let subnet = if config.network_subnet != "" { config.network_subnet.clone() } else { BRIDGE_SUBNET.clone() }
+        let gateway = if config.network_gateway != "" { config.network_gateway.clone() } else { BRIDGE_GATEWAY.clone() }
+        let gateway6 = if config.network_ip6_gateway != "" { config.network_ip6_gateway.clone() } else if config.ip6 != "" { ipv6_gateway_for_v4(subnet) } else { "" }
+        let prefix: u8 = if config.network_prefix != 0 { config.network_prefix } else { 16u8 }
+        ensure_bridge(BridgeSpec { ipt: ipt.clone(), restore: restore.clone(), dir: dir.clone(), bridge, subnet, gateway, gateway6, prefix })?
+        let id = link_id(config.name)
+        let nft_probe = iptables_uses_nft(ipt)
+        let ports: Vec<PortMap> = []
+        for spec in config.ports { ports.push(parse_port(spec)?) }
+        if ports.len() > 0 {
+            let handled = false
+            if nft_probe {
+                let comment = "husk-$id"
+                handled = true
+                for m in ports {
+                    if !runtime.nft_add_port_rules(comment, m.host_ip, m.proto, m.host, config.ip, m.container) {
+                        handled = false
+                        break
+                    }
+                }
+                if !handled { let _ = runtime.nft_delete_comment(comment) }
+            }
+            if !handled {
+                let batched = apply_rules_restore(restore, dir, port_rules_action(id, config.ip, ports, "-A"))
+                if !batched {
+                    // Undo any partially applied batch before falling back to per-rule commands.
+                    if restore != "" {
+                        for m in ports { let _ = apply_port_rules(ipt, id, config.ip, m, "-D") }
+                    }
+                    for m in ports {
+                        if !apply_port_rules(ipt, id, config.ip, m, "-A") {
+                            fail runtime.Invalid { why: "failed to publish port ${m.host}:${m.container}/${m.proto}" }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        runtime.Invalid { why } => {
+            network_cleanup(dir, config)
+            fail runtime.Invalid { why: why.clone() }
+        },
+    }
+}
+
+pub fn network_cleanup(dir: str, config: ContainerConfig)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    if config.network != "bridge" { return }
+    if runtime.Linux.uid() != 0 {
+        rootless_network_cleanup(dir)
+        return
+    }
+    let id = link_id(config.name)
+    let ipt = find_program("iptables")
+    if ipt != "" {
+        let ports: Vec<PortMap> = []
+        for spec in config.ports {
+            let m = parse_port(spec) ?? continue
+            ports.push(m)
+        }
+        if ports.len() > 0 {
+            if iptables_uses_nft(ipt) {
+                let _ = runtime.nft_delete_comment("husk-$id")
+            } else {
+                let batched = apply_rules_restore(find_program("iptables-restore"), dir, port_rules_action(id, config.ip, ports, "-D"))
+                if !batched {
+                    for m in ports { let _ = apply_port_rules(ipt, id, config.ip, m, "-D") }
+                }
+            }
+        }
+    }
+    let veth_h = "bh$id"
+    if runtime.link_exists(veth_h) {
+        let _ = runtime.delete_link(veth_h)
+    }
+    for att in config.attachments {
+        if att.veth_host != "" && runtime.link_exists(att.veth_host) {
+            let _ = runtime.delete_link(att.veth_host)
+        }
+    }
+}
+
+pub fn cleanup_network_bridge(home: str, net: NetworkConfig)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    if runtime.Linux.uid() != 0 { return }
+    let bridge = network_bridge_name(net.id)
+    let ipt = find_program("iptables")
+    if ipt != "" && net.subnet != "" {
+        delete_bridge_rules(BridgeSpec { ipt, dir: home.clone(), bridge: bridge.clone(), subnet: net.subnet.clone() })
+    }
+    if runtime.link_exists(bridge) {
+        let _ = runtime.delete_link(bridge)
+    }
+}
+
+pub fn cleanup_all(home: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    if runtime.Linux.uid() != 0 {
+        fail runtime.Invalid { why: "network cleanup requires root" }
+    }
+    for name in list_containers(home)? {
+        let config = read_config(container_path(home, name)) ?? continue
+        if config.network != "bridge" { continue }
+        let state = read_state(container_path(home, name)) ?? ContainerState {}
+        if container_active(state) {
+            fail runtime.Invalid { why: "container is running on bridge network: $name" }
+        }
+    }
+    for name in list_containers(home)? {
+        let config = read_config(container_path(home, name)) ?? continue
+        if config.network == "bridge" { network_cleanup(container_path(home, name), config) }
+    }
+    for entry in std.sys.Fs.list("/sys/class/net")? {
+        let name = entry.name.clone()
+        if name.starts_with("bh") && name.len() == 10 && runtime.link_exists(name) {
+            let _ = runtime.delete_link(name)
+        }
+    }
+    let ipt = find_program("iptables")
+    if ipt != "" {
+        delete_bridge_rules(BridgeSpec { ipt, dir: home.clone(), bridge: BRIDGE_NAME.clone(), subnet: BRIDGE_SUBNET.clone() })
+    }
+    for net in list_network_configs(home) ?? [] {
+        if !builtin_network(net.name) { cleanup_network_bridge(home, net) }
+    }
+    if runtime.link_exists(BRIDGE_NAME) {
+        if !runtime.delete_link(BRIDGE_NAME) {
+            fail runtime.Invalid { why: "cannot delete bridge $BRIDGE_NAME (is it still in use?)" }
+        }
+    }
+}
+
+
+/// Run nftables table/rule CRUD in a fresh user+network namespace and verify
+/// kernel state. Used as a non-root live test for the in-Blood nft backend.
+pub fn nft_selftest() -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux }
+{
+    let host_uid = runtime.Linux.uid()
+    let host_gid = runtime.Linux.gid()
+    let rootless = host_uid != 0
+    let mapping = if rootless { runtime.id_map() } else { runtime.IdMap {} }
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = runtime.Linux.pair(1, 0x80001, 0, mut fds) ?? return false
+    let pid = runtime.fork_process() ?? 1
+    if pid == 0 {
+        let _ = runtime.Linux.close(fds.read)
+        let code = try {
+            runtime.enter_user_ns(fds.write, rootless)?
+            let _ = runtime.Linux.unshare(0x40000000)? // CLONE_NEWNET
+            runtime.create_bridge("husk0")?
+            runtime.set_link_up("husk0")?
+            let nat_comment = "husk-selftest-nat"
+            let in_comment = "husk-selftest-in"
+            let out_comment = "husk-selftest-out"
+            let port_comment = "husk-selftest-port"
+            if !runtime.nft_ensure_table() { 20i32 } else if !runtime.nft_add_bridge_rules(runtime.NftBridgeRules { bridge: "husk0", subnet: "10.88.0.0/16", nat_comment: nat_comment.clone(), in_comment: in_comment.clone(), out_comment: out_comment.clone() }) { 21i32 } else {
+                if !runtime.nft_rule_comment_exists(2, "husk", "nat_postrouting", nat_comment) { 2i32 } else {
+                    if !runtime.nft_rule_comment_exists(2, "husk", "filter_forward", in_comment) { 3i32 } else {
+                        if !runtime.nft_add_port_rules(port_comment, "", "tcp", 18080, "10.88.0.2", 80) { 4i32 } else {
+                            if !runtime.nft_rule_comment_exists(2, "husk", "nat_prerouting", port_comment) { 5i32 } else {
+                                if !runtime.nft_delete_comment(port_comment) { 6i32 } else {
+                                    if runtime.nft_rule_comment_exists(2, "husk", "nat_prerouting", port_comment) { 7i32 } else {
+                                        if !runtime.nft_delete_bridge_rules(nat_comment, in_comment, out_comment) { 8i32 } else {
+                                            if runtime.nft_rule_comment_exists(2, "husk", "nat_postrouting", nat_comment) { 9i32 } else { 0i32 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch { err => { let _ = err; 10i32 } }
+        runtime.Linux.quit(code)
+        return false
+    }
+    let _ = runtime.Linux.close(fds.write)
+    if rootless {
+        let setup = try {
+            runtime.configure_child(pid, fds.read, host_uid, host_gid, mapping)?
+            true
+        } catch { err => { let _ = err; false } }
+        if !setup {
+            let _ = runtime.wait_process(pid) ?? 0
+            return false
+        }
+    } else {
+        let _ = runtime.Linux.close(fds.read)
+    }
+    let status = runtime.wait_process(pid) ?? 1
+    if status != 0 { std.sys.Stdio.eprintln("nft-selftest child status $status") }
+    status == 0
+}

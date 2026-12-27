@@ -1,0 +1,286 @@
+namespace husk
+
+/// One host-side view of a process inside a container's PID namespace.
+struct ProcSample {
+    pid: i32 = 0
+    ppid: i32 = 0
+    uid: u32 = 0
+    state: str = ""
+    comm: str = ""
+    cmdline: str = ""
+    rss_kb: u64 = 0
+    ticks: u64 = 0
+    start_ticks: u64 = 0
+    tty_nr: i32 = 0
+}
+
+fn proc_field(text: str, prefix: str) -> str {
+    for line in text.split("\n") {
+        if line.starts_with(prefix) { return line[prefix.len()..line.len()].trim().clone() }
+    }
+    ""
+}
+
+fn read_proc_optional(path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) ?? return ""
+    bytes.into_str() ?? ""
+}
+
+fn parse_proc(pid: i32) -> Option<ProcSample> needs { std.sys.Fs } {
+    if pid <= 0 { return .None }
+    let stat = read_proc_optional("/proc/$pid/stat", 8192)
+    if stat == "" { return .None }
+    let close: u64 = 0
+    let found_close = false
+    for i in 0..stat.len() {
+        if stat.byte(i) == ')' { close = i; found_close = true }
+    }
+    if !found_close || close < 2 { return .None }
+    let open = stat.find("(") ?? return .None
+    if open >= close { return .None }
+    let comm = stat[open + 1..close].clone()
+    let fields = stat[close + 1..stat.len()].trim().split_whitespace()
+    if fields.len() < 20 { return .None }
+    let state = fields[0].clone()
+    let ppid = std.text.parse_i64(fields[1]) ?? 0
+    let tty = std.text.parse_i64(fields[4]) ?? 0
+    let utime = std.text.parse_u64(fields[11]) ?? 0
+    let stime = std.text.parse_u64(fields[12]) ?? 0
+    let start_ticks = std.text.parse_u64(fields[19]) ?? 0
+    let status = read_proc_optional("/proc/$pid/status", 16384)
+    let uid_line = proc_field(status, "Uid:")
+    let uid_words = uid_line.split_whitespace()
+    let uid = if uid_words.len() > 0 { (std.text.parse_u64(uid_words[0]) ?? 0).to_u32() } else { 0u32 }
+    let rss_line = proc_field(status, "VmRSS:")
+    let rss_words = rss_line.split_whitespace()
+    let rss_kb = if rss_words.len() > 0 { std.text.parse_u64(rss_words[0]) ?? 0 } else { 0u64 }
+    let raw_cmd = read_proc_optional("/proc/$pid/cmdline", 4096)
+    let cmd = raw_cmd.replace("\u{0}", " ").trim().clone()
+    let cmdline = if cmd != "" { cmd } else { "[$comm]" }
+    .Some(ProcSample {
+        pid,
+        ppid: ppid.to_i32(),
+        uid,
+        state,
+        comm,
+        cmdline,
+        rss_kb,
+        ticks: utime + stime,
+        start_ticks,
+        tty_nr: tty.to_i32(),
+    })
+}
+
+fn parse_pid(name: str) -> Option<i32> {
+    if name == "" || name.len() > 9 { return .None }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_digit(name.byte(i)) { return .None }
+    }
+    let n = std.text.parse_u64(name) ?? return .None
+    if n == 0 || n > 2147483647 { return .None }
+    .Some(n.to_i32())
+}
+
+fn namespace_of(pid: i32) -> str needs { std.sys.Fs } {
+    let link = std.sys.Fs.read_link("/proc/$pid/ns/pid") ?? return ""
+    link
+}
+
+fn parse_proc_stat_total() -> (u64, u64) needs { std.sys.Fs } {
+    let text = read_proc_optional("/proc/stat", 8192)
+    let lines = text.split("\n")
+    if lines.len() == 0 { return (0, 1) }
+    let words = lines[0].trim().split_whitespace()
+    let total: u64 = 0
+    for i in 1..words.len() {
+        total += std.text.parse_u64(words[i]) ?? 0
+    }
+    // Count online CPUs from cpuN lines.
+    let cpus: u64 = 0
+    for line in lines {
+        if line.starts_with("cpu") && line.len() > 3 && std.text.is_ascii_digit(line.byte(3)) { cpus += 1 }
+    }
+    (total, if cpus == 0 { 1 } else { cpus })
+}
+
+fn host_mem_total_kb() -> u64 needs { std.sys.Fs } {
+    let text = read_proc_optional("/proc/meminfo", 8192)
+    let line = proc_field(text, "MemTotal:")
+    let words = line.split_whitespace()
+    if words.len() > 0 { std.text.parse_u64(words[0]) ?? 0 } else { 0 }
+}
+
+/// All processes that share the container init's PID namespace. Scanning
+/// /proc by namespace inode works for both rootful and rootless containers
+/// and does not depend on the host PID of individual children.
+fn container_pids(init_pid: i32) -> Vec<ProcSample> needs { std.sys.Fs } {
+    let out: Vec<ProcSample> = []
+    if init_pid <= 0 { return out }
+    let ns = namespace_of(init_pid)
+    if ns == "" { return out }
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = parse_pid(entry.name) ?? continue
+        if pid == init_pid {
+            if parse_proc(pid) is .Some(info) { out.push(info) }
+            continue
+        }
+        if namespace_of(pid) != ns { continue }
+        if parse_proc(pid) is .Some(info) { out.push(info) }
+    }
+    out.sort_by_key(|p: ProcSample| -> i32 { p.pid })
+    out
+}
+
+fn signal_container_pids(init_pid: i32, sig: i32) needs { std.sys.Fs, runtime.Linux } {
+    for p in container_pids(init_pid) {
+        let id = runtime.capture_process(p.pid)
+        let _ = runtime.signal_process_id(id, sig)
+    }
+}
+
+@derive(Copy)
+struct StatsSnapshot {
+    ticks: u64 = 0
+    rss_bytes: u64 = 0
+    pids: u64 = 0
+    system_ticks: u64 = 0
+    online_cpus: u64 = 1
+    memory_limit: u64 = 0
+    pids_limit: u64 = 0
+}
+
+fn read_limit_file(path: str, fallback: u64) -> u64 needs { std.sys.Fs } {
+    let text = read_proc_optional(path, 256)
+    if text == "" { return fallback }
+    let trimmed = text.trim()
+    if trimmed == "max" { return fallback }
+    std.text.parse_u64(trimmed) ?? fallback
+}
+
+fn stats_snapshot(home: str, dir: str, config: ContainerConfig, state: ContainerState) -> StatsSnapshot
+    needs { std.sys.Fs, std.sys.Env, runtime.Linux }
+{
+    let pids = container_pids(state.pid.to_i32())
+    let snap = StatsSnapshot {}
+    for p in pids {
+        snap.ticks += p.ticks
+        snap.rss_bytes += p.rss_kb * 1024
+        snap.pids += 1
+    }
+    let (total, cpus) = parse_proc_stat_total()
+    snap.system_ticks = total
+    snap.online_cpus = cpus
+    let cg = if has_config_limits(config) { cgroup_path(config.name) } else { "" }
+    if cg != "" {
+        let mem_current = read_limit_file("$cg/memory.current", 0)
+        if mem_current > 0 { snap.rss_bytes = mem_current }
+        let pids_current = read_limit_file("$cg/pids.current", 0)
+        if pids_current > 0 { snap.pids = pids_current }
+        snap.memory_limit = read_limit_file("$cg/memory.max", 0)
+        snap.pids_limit = read_limit_file("$cg/pids.max", 0)
+    }
+    if snap.memory_limit == 0 && config.memory != "" {
+        let limit = try { parse_size(config.memory)? } catch { runtime.Invalid { .. } => 0 }
+        if limit > 0 { snap.memory_limit = limit }
+    }
+    if snap.memory_limit == 0 { snap.memory_limit = host_mem_total_kb() * 1024 }
+    if snap.pids_limit == 0 && config.pids_limit != "" {
+        snap.pids_limit = std.text.parse_u64(config.pids_limit.trim()) ?? 0
+    }
+    snap
+}
+
+fn cpu_percent(now: StatsSnapshot, before: StatsSnapshot) -> f64 {
+    let d_ticks = if now.ticks >= before.ticks { now.ticks - before.ticks } else { now.ticks }
+    let d_total = if now.system_ticks >= before.system_ticks { now.system_ticks - before.system_ticks } else { now.system_ticks }
+    if d_total == 0 { return 0.0 }
+    let pct = (d_ticks.to_f64() / d_total.to_f64()) * now.online_cpus.to_f64() * 100.0
+    if pct < 0.0 { 0.0 } else { pct }
+}
+
+fn cpu_usage_ns(snap: StatsSnapshot) -> u64 {
+    // Linux reports /proc ticks in USER_HZ (100 Hz on supported targets).
+    snap.ticks * 10_000_000
+}
+
+fn stats_json_for(name: str, now: StatsSnapshot, before: StatsSnapshot) -> str {
+    let pct = cpu_percent(now, before)
+    let total = cpu_usage_ns(now)
+    let pre = cpu_usage_ns(before)
+    let sys_now = now.system_ticks * 10_000_000
+    let sys_before = before.system_ticks * 10_000_000
+    let per_cpu = total / if now.online_cpus > 0 { now.online_cpus } else { 1 }
+    let net = "{}"
+    "{\"read\":\"1970-01-01T00:00:00Z\",\"preread\":\"1970-01-01T00:00:00Z\",\"pids_stats\":{\"current\":${now.pids}},\"blkio_stats\":{\"io_service_bytes_recursive\":[],\"io_serviced_recursive\":[],\"io_queue_recursive\":[],\"io_service_time_recursive\":[],\"io_wait_time_recursive\":[],\"io_merged_recursive\":[],\"io_time_recursive\":[],\"sectors_recursive\":[]},\"num_procs\":${now.pids},\"storage_stats\":{},\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":$total,\"percpu_usage\":[$per_cpu],\"usage_in_kernelmode\":0,\"usage_in_usernormode\":$total},\"system_cpu_usage\":$sys_now,\"online_cpus\":${now.online_cpus},\"throttling_data\":{\"periods\":0,\"throttled_periods\":0,\"throttled_time\":0}},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":$pre,\"percpu_usage\":[$pre],\"usage_in_kernelmode\":0,\"usage_in_usernormode\":$pre},\"system_cpu_usage\":$sys_before,\"online_cpus\":${before.online_cpus},\"throttling_data\":{\"periods\":0,\"throttled_periods\":0,\"throttled_time\":0}},\"memory_stats\":{\"usage\":${now.rss_bytes},\"max_usage\":${now.rss_bytes},\"stats\":{\"cache\":0,\"rss\":${now.rss_bytes}},\"limit\":${now.memory_limit}},\"name\":${std.json.encode("/$name")},\"id\":${std.json.encode(name)},\"networks\":$net,\"cpu_percent\":$pct}"
+}
+
+pub fn stats_json(home: str, dir: str, name: str, config: ContainerConfig, state: ContainerState) -> str
+    needs { std.sys.Fs, std.sys.Env, runtime.Linux, std.sys.SleepSys }
+{
+    let before = stats_snapshot(home, dir, config, state)
+    let _ = std.sys.SleepSys.usleep(50_000)
+    let now = stats_snapshot(home, dir, config, state)
+    stats_json_for(name, now, before)
+}
+
+pub fn top_json(init_pid: i32) -> str
+    needs { std.sys.Fs }
+{
+    let titles: Vec<str> = ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"]
+    let titles_json = std.json.encode(titles)
+    let rows: Vec<str> = []
+    for p in container_pids(init_pid) {
+        if p.pid == init_pid { continue }
+        let c = "0.0"
+        let tty = if p.tty_nr == 0 { "?" } else { "pts/0" }
+        let secs = p.ticks / 100
+        let time_text = "${secs / 60}:${if secs % 60 < 10 { "0" } else { "" }}${secs % 60}"
+        let row: Vec<str> = ["${p.uid}", "${p.pid}", "${p.ppid}", c, "00:00", tty, time_text, p.cmdline.clone()]
+        rows.push(std.json.encode(row))
+    }
+    "{\"Titles\":$titles_json,\"Processes\":[${std.text.join(rows, ",")}]}"
+}
+
+
+fn stats_targets(home: str, names: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    if names.len() > 0 { return names.clone() }
+    list_containers(home) ?? []
+}
+
+pub fn print_stats(home: str, names: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, runtime.Linux, std.os.Libc, std.sys.Clock }
+    fails { std.sys.IoError, runtime.Invalid, std.Malformed }
+{
+    let targets = stats_targets(home, names)
+    line("NAME\tPID\tCPU%\tMEM\tLIMIT\tPIDS")?
+    for name in targets {
+        let dir = existing_container_dir(home, name)?
+        let config = read_config(dir)?
+        let state = read_live_state(home, dir) ?? read_state(dir)?
+        if state.status != "running" && state.status != "starting" && state.status != "restarting" { continue }
+        let before = stats_snapshot(home, dir, config, state)
+        let _ = std.sys.SleepSys.usleep(50_000)
+        let now = stats_snapshot(home, dir, config, state)
+        let pct = cpu_percent(now, before)
+        let mem_mb = now.rss_bytes / 1048576
+        let limit_mb = now.memory_limit / 1048576
+        line("$name\t${state.pid}\t$pct\t${mem_mb}MiB\t${limit_mb}MiB\t${now.pids}")?
+    }
+}
+
+pub fn print_top(home: str, name: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, runtime.Linux, std.sys.SleepSys, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, runtime.Invalid, std.Malformed }
+{
+    let dir = existing_container_dir(home, name)?
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    let _ = running_process(state, name)?
+    line("UID\tPID\tPPID\tC\tSTIME\tTTY\tTIME\tCMD")?
+    for p in container_pids(state.pid.to_i32()) {
+        if p.pid == state.pid.to_i32() { continue }
+        let secs = p.ticks / 100
+        let time_text = "${secs / 60}:${if secs % 60 < 10 { "0" } else { "" }}${secs % 60}"
+        let tty = if p.tty_nr == 0 { "?" } else { "pts/0" }
+        line("${p.uid}\t${p.pid}\t${p.ppid}\t0.0\t00:00\t$tty\t$time_text\t${p.cmdline}")?
+    }
+}

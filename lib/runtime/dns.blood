@@ -1,0 +1,384 @@
+namespace runtime
+
+// Embedded per-container DNS proxy for bridge containers. It listens on
+// 127.0.0.11:53 inside the container network namespace, answers names from the
+// bind-mounted /etc/hosts (kept fresh by bridge hosts sync), and forwards other
+// lookups to the container's helper/host upstream resolvers.
+
+struct DnsQuestion {
+    id: u16 = 0
+    rd: bool = false
+    name: str = ""
+    qtype: u16 = 0
+    qclass: u16 = 0
+}
+
+struct DnsLookup {
+    found: bool = false
+    v4: Vec<str> = []
+    v6: Vec<str> = []
+}
+
+fn dns_port_be(port: u16) -> u16 {
+    let hi = (port.to_u32() / 256) & 255
+    let lo = port.to_u32() & 255
+    (hi | (lo << 8)).to_u16()
+}
+
+fn dns_parse_ipv4(text: str) -> Option<[u8; 4]> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 {
+        let n = std.text.parse_u64(parts[i]) ?? return .None
+        if n > 255 { return .None }
+        out[i] = n.to_u8()
+    }
+    .Some(out)
+}
+
+fn dns_push_u16(mut out: Vec<u8>, value: u16) {
+    out.push(((value >> 8) & 255).to_u8())
+    out.push((value & 255).to_u8())
+}
+
+fn dns_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 255).to_u8())
+    out.push(((value >> 16) & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+    out.push((value & 255).to_u8())
+}
+
+fn dns_write_question(mut out: Vec<u8>, q: DnsQuestion) {
+    dns_push_u16(mut out, q.id)
+    let flags_hi: u8 = 0x84 | (if q.rd { 1u8 } else { 0u8 })
+    out.push(flags_hi)
+    out.push(0x80)
+    dns_push_u16(mut out, 1)
+    dns_push_u16(mut out, 0)
+    dns_push_u16(mut out, 0)
+    dns_push_u16(mut out, 0)
+    for label in q.name.split(".") {
+        if label == "" { continue }
+        if label.len() > 63 { continue }
+        out.push(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push(0)
+    dns_push_u16(mut out, q.qtype)
+    dns_push_u16(mut out, q.qclass)
+}
+
+fn dns_error_response(q: DnsQuestion, rcode: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    dns_push_u16(mut out, q.id)
+    let flags_hi: u8 = 0x84 | (if q.rd { 1u8 } else { 0u8 })
+    out.push(flags_hi)
+    out.push(0x80 | (rcode & 0x0f))
+    dns_push_u16(mut out, 1)
+    dns_push_u16(mut out, 0)
+    dns_push_u16(mut out, 0)
+    dns_push_u16(mut out, 0)
+    for label in q.name.split(".") {
+        if label == "" { continue }
+        if label.len() > 63 { continue }
+        out.push(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push(0)
+    dns_push_u16(mut out, q.qtype)
+    dns_push_u16(mut out, q.qclass)
+    out
+}
+
+fn dns_parse_name(data: [u8], start: u64) -> Option<(str, u64)> {
+    let at = start
+    let next = start
+    let jumped = false
+    let loops: u64 = 0
+    let out: Vec<u8> = []
+    while true {
+        if at >= data.len() || loops > 128 { return .None }
+        let len = data[at]
+        if len == 0 {
+            if !jumped { next = at + 1 }
+            break
+        }
+        if (len & 0xc0) == 0xc0 {
+            if at + 1 >= data.len() { return .None }
+            if !jumped { next = at + 2; jumped = true }
+            at = ((len & 0x3f).to_u64() << 8) | data[at + 1].to_u64()
+            loops += 1
+            continue
+        }
+        if (len & 0xc0) != 0 || len > 63 { return .None }
+        let end = at + 1 + len.to_u64()
+        if end > data.len() { return .None }
+        if out.len() > 0 { out.push('.') }
+        if out.len() + len.to_u64() > 253 { return .None }
+        for i in at + 1..end {
+            let c = data[i]
+            if c == 0 { return .None }
+            if c >= 'A' && c <= 'Z' { out.push(c + 32) } else { out.push(c) }
+        }
+        at = end
+        next = at
+        loops += 1
+    }
+    let name = std.text.from_utf8_slice(out.view_of()) ?? return .None
+    .Some((name, next))
+}
+
+fn dns_parse_query(data: [u8]) -> Option<DnsQuestion> {
+    if data.len() < 12 { return .None }
+    if (data[2] & 0x80) != 0 { return .None }
+    let qd = (data[4].to_u64() << 8) | data[5].to_u64()
+    if qd == 0 { return .None }
+    let found = dns_parse_name(data, 12) ?? return .None
+    let name = found.0
+    let after = found.1
+    if after + 4 > data.len() { return .None }
+    let qtype = ((data[after].to_u32() << 8) | data[after + 1].to_u32()).to_u16()
+    let qclass = ((data[after + 2].to_u32() << 8) | data[after + 3].to_u32()).to_u16()
+    .Some(DnsQuestion {
+        id: ((data[0].to_u32() << 8) | data[1].to_u32()).to_u16(),
+        rd: (data[2] & 1) != 0,
+        name,
+        qtype,
+        qclass,
+    })
+}
+
+pub fn dns_read_hosts() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("/etc/hosts") ?? ""
+}
+
+pub fn dns_lookup_hosts(text: str, name: str) -> DnsLookup {
+    let out = DnsLookup {}
+    for line in text.split("\n") {
+        let pair = line.split_once("#") ?? std.text.Pair { before: line.clone(), after: "" }
+        let words = pair.before.trim().split_whitespace()
+        if words.len() < 2 { continue }
+        let ip = words[0]
+        let matched = for i in 1..words.len() {
+            let alias = std.text.ascii_lower_str(words[i])
+            let trimmed = std.text.strip_suffix(alias, ".") ?? alias.clone()
+            if trimmed == name { break true }
+        } else { false }
+        if !matched { continue }
+        out.found = true
+        if ip.contains(":") {
+            if ipv6_bytes(ip) is .Some(_) { out.v6.push(ip.clone()) }
+        } else if dns_parse_ipv4(ip) is .Some(_) {
+            out.v4.push(ip.clone())
+        }
+    }
+    out
+}
+
+pub fn dns_local_response(q: DnsQuestion, hosts: DnsLookup) -> Vec<u8> {
+    let answer_bytes: Vec<u8> = []
+    let count: u64 = 0
+    if q.qclass == 1 && (q.qtype == 1 || q.qtype == 255) {
+        for ip in hosts.v4 {
+            let raw = dns_parse_ipv4(ip) ?? continue
+            answer_bytes.push(0xc0)
+            answer_bytes.push(0x0c)
+            dns_push_u16(mut answer_bytes, 1)
+            dns_push_u16(mut answer_bytes, 1)
+            dns_push_u32(mut answer_bytes, 1)
+            dns_push_u16(mut answer_bytes, 4)
+            for i in 0..4 { answer_bytes.push(raw[i]) }
+            count += 1
+        }
+    }
+    if q.qclass == 1 && (q.qtype == 28 || q.qtype == 255) {
+        for ip in hosts.v6 {
+            let raw = ipv6_bytes(ip) ?? continue
+            answer_bytes.push(0xc0)
+            answer_bytes.push(0x0c)
+            dns_push_u16(mut answer_bytes, 28)
+            dns_push_u16(mut answer_bytes, 1)
+            dns_push_u32(mut answer_bytes, 1)
+            dns_push_u16(mut answer_bytes, 16)
+            for i in 0..16 { answer_bytes.push(raw[i]) }
+            count += 1
+        }
+    }
+    let out: Vec<u8> = []
+    dns_push_u16(mut out, q.id)
+    let flags_hi: u8 = 0x84 | (if q.rd { 1u8 } else { 0u8 })
+    out.push(flags_hi)
+    out.push(0x80)
+    dns_push_u16(mut out, 1)
+    dns_push_u16(mut out, count.to_u16())
+    dns_push_u16(mut out, 0)
+    dns_push_u16(mut out, 0)
+    for label in q.name.split(".") {
+        if label == "" { continue }
+        if label.len() > 63 { continue }
+        out.push(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push(0)
+    dns_push_u16(mut out, q.qtype)
+    dns_push_u16(mut out, q.qclass)
+    out.push_bytes(answer_bytes.view_of())
+    out
+}
+
+fn dns_poll_read(fd: i32, timeout_ms: i32) -> bool needs { Linux } {
+    let fds: [PollFd; 1] = [PollFd { fd, events: 1, revents: 0 }]
+    let n = Linux.poll(mut fds, 1, timeout_ms) ?? 0
+    n > 0 && (fds[0].revents & 0x1f) != 0
+}
+
+fn dns_forward_v4(query: [u8], server: [u8; 4]) -> Option<Vec<u8>> needs { Linux } {
+    let fd = try { Linux.socket(2, 2 | SOCK_CLOEXEC, 0)? } catch { std.os.Errno { .. } => return .None }
+    defer { let _ = Linux.close(fd) }
+    let addr = SockAddrIn4 { family: 2, port: dns_port_be(53), addr: server, zero: [0; 8] }
+    let sent = try { Linux.sendto_in(fd, query, 0, addr, 16)? } catch { std.os.Errno { .. } => return .None }
+    if sent != query.len().to_i64() { return .None }
+    if !dns_poll_read(fd, 800) { return .None }
+    let buf: [u8; 4096] = [0; 4096]
+    let from = SockAddrIn4 { family: 0, port: 0, addr: [0; 4], zero: [0; 8] }
+    let flen: u32 = 16
+    let n = try { Linux.recvfrom_in(fd, mut buf, 0, mut from, mut flen)? } catch { std.os.Errno { .. } => return .None }
+    if n < 12 { return .None }
+    let count = n.to_u64()
+    if count > 4096 { return .None }
+    if buf[0] != query[0] || buf[1] != query[1] { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(buf[0..count])
+    .Some(out)
+}
+
+fn dns_forward_v6(query: [u8], server: [u8; 16]) -> Option<Vec<u8>> needs { Linux } {
+    let fd = try { Linux.socket(10, 2 | SOCK_CLOEXEC, 0)? } catch { std.os.Errno { .. } => return .None }
+    defer { let _ = Linux.close(fd) }
+    let addr = SockAddrIn6 { family: 10, port: dns_port_be(53), flowinfo: 0, addr: server, scope: 0 }
+    let sent = try { Linux.sendto_in6(fd, query, 0, addr, 28)? } catch { std.os.Errno { .. } => return .None }
+    if sent != query.len().to_i64() { return .None }
+    if !dns_poll_read(fd, 800) { return .None }
+    let buf: [u8; 4096] = [0; 4096]
+    let from = SockAddrIn6 { family: 0, port: 0, flowinfo: 0, addr: [0; 16], scope: 0 }
+    let flen: u32 = 28
+    let n = try { Linux.recvfrom_in6(fd, mut buf, 0, mut from, mut flen)? } catch { std.os.Errno { .. } => return .None }
+    if n < 12 { return .None }
+    let count = n.to_u64()
+    if count > 4096 { return .None }
+    if buf[0] != query[0] || buf[1] != query[1] { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(buf[0..count])
+    .Some(out)
+}
+
+pub fn dns_forward(query: [u8], upstream: Vec<str>) -> Option<Vec<u8>> needs { Linux } {
+    for server in upstream {
+        if server.contains(":") {
+            match ipv6_bytes(server) {
+                .Some(ip6) => {
+                    if dns_forward_v6(query, ip6) is .Some(resp) { return .Some(resp) }
+                },
+                .None => (),
+            }
+        } else {
+            match dns_parse_ipv4(server) {
+                .Some(ip4) => {
+                    if dns_forward_v4(query, ip4) is .Some(resp) { return .Some(resp) }
+                },
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+pub fn dns_handle_query(query: [u8], upstream: Vec<str>) -> Vec<u8> needs { std.sys.Fs, Linux } {
+    let q = dns_parse_query(query) ?? return []
+    if q.qclass != 1 { return dns_error_response(q, 5) }
+    let lookup = dns_lookup_hosts(dns_read_hosts(), q.name)
+    if lookup.found { return dns_local_response(q, lookup) }
+    if upstream.len() > 0 {
+        if dns_forward(query, upstream) is .Some(resp) { return resp }
+        return dns_error_response(q, 2)
+    }
+    dns_error_response(q, 3)
+}
+
+fn dns_proxy_run(upstream: Vec<str>, ready_fd: i32) -> bool needs { Linux, std.sys.Fs } {
+    let fd = try { Linux.socket(2, 2 | SOCK_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => {
+            let err: [u8; 1] = [if code > 0 && code < 255 { code.to_u8() } else { 5u8 }]
+            let _ = try { Linux.write(ready_fd, err)?; true } catch { std.os.Errno { .. } => false }
+            let _ = Linux.close(ready_fd)
+            return false
+        },
+    }
+    defer { let _ = Linux.close(fd) }
+    // Rootless pasta may hold a wildcard IPv6 UDP/53 socket in the container
+    // namespace; reuse options let our address-specific 127.0.0.11:53 bind coexist.
+    let _ = try { let _ = Linux.setsockopt_i32(fd, 1, 2, IntOption { value: 1 }, 4)?; true } catch { std.os.Errno { .. } => false }
+    let _ = try { let _ = Linux.setsockopt_i32(fd, 1, 15, IntOption { value: 1 }, 4)?; true } catch { std.os.Errno { .. } => false }
+    let addr = SockAddrIn4 { family: 2, port: dns_port_be(53), addr: [127, 0, 0, 11], zero: [0; 8] }
+    let err_code = try {
+        let _ = Linux.bind_in(fd, addr, 16)?
+        0u8
+    } catch { std.os.Errno { code } => if code > 0 && code < 255 { code.to_u8() } else { 5u8 } }
+    if err_code != 0 {
+        let err: [u8; 1] = [err_code]
+        let _ = try { Linux.write(ready_fd, err)?; true } catch { std.os.Errno { .. } => false }
+        let _ = Linux.close(ready_fd)
+        return false
+    }
+    let _ = try { Linux.write(ready_fd, b"1")?; true } catch { std.os.Errno { .. } => false }
+    let _ = Linux.close(ready_fd)
+    let buf: [u8; 2048] = [0; 2048]
+    while true {
+        let fds: [PollFd; 1] = [PollFd { fd, events: 1, revents: 0 }]
+        let ready = Linux.poll(mut fds, 1, -1) ?? 0
+        if ready <= 0 { continue }
+        let from = SockAddrIn4 { family: 0, port: 0, addr: [0; 4], zero: [0; 8] }
+        let flen: u32 = 16
+        let n = try { Linux.recvfrom_in(fd, mut buf, 0, mut from, mut flen)? } catch { std.os.Errno { .. } => continue }
+        if n <= 0 { continue }
+        let count = if n > 2048 { 2048u64 } else { n.to_u64() }
+        let response = dns_handle_query(buf[0..count], upstream)
+        if response.len() == 0 { continue }
+        let _ = try { Linux.sendto_in(fd, response.view_of(), 0, from, flen)? } catch { std.os.Errno { .. } => -1 }
+    }
+    false
+}
+
+/// Fork a DNS proxy child in the current container namespaces and wait until it
+/// has bound 127.0.0.11:53. Called by container PID 1 after forking the workload
+/// so the workload retains PID 2.
+pub fn spawn_dns_proxy(upstream: Vec<str>) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno }
+{
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = try {
+        let n = Linux.pair(1, 0x80001, 0, mut fds)?
+        n
+    } catch { std.os.Errno { code } => fail std.os.Errno { code } }
+    let pid = try { Linux.fork()? } catch { std.os.Errno { code } => fail std.os.Errno { code } }
+    if pid == 0 {
+        let _ = Linux.close(fds.read)
+        let ok = dns_proxy_run(upstream, fds.write)
+        Linux.quit(if ok { 0 } else { 1 })
+        return 0
+    }
+    let _ = Linux.close(fds.write)
+    let ready: [u8; 1] = [0; 1]
+    let got = try { Linux.read(fds.read, mut ready)? } catch { std.os.Errno { .. } => -1i64 }
+    let _ = Linux.close(fds.read)
+    if got != 1 || ready[0] != '1' {
+        let _ = Linux.kill(pid, 9) ?? 0
+        let status = std.sys.SpawnStatus { value: 0 }
+        let _ = Linux.wait(pid, mut status, 0) ?? 0
+        let code = if got == 1 && ready[0] != 0 { ready[0].to_i32() } else { std.os.EIO }
+        fail std.os.Errno { code }
+    }
+    pid
+}

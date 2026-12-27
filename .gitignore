@@ -1,0 +1,5 @@
+/husk
+/target/
+__pycache__/
+*.pyc
+/artifacts/

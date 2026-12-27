@@ -1,0 +1,109 @@
+namespace husk
+
+test "container names are validated" {
+    assert (try validate_container_name("web-1")) is .Ok
+    assert (try validate_container_name("a.b_c")) is .Ok
+    assert (try validate_container_name("")) is .Err
+    assert (try validate_container_name("-bad")) is .Err
+    assert (try validate_container_name("bad/name")) is .Err
+    assert (try validate_container_name("..")) is .Err
+}
+
+test "signal names and numbers parse with fallback" {
+    assert signal_number("TERM", 9) == 15
+    assert signal_number("SIGKILL", 15) == 9
+    assert signal_number("15", 9) == 15
+    assert signal_number("USR1", 9) == 10
+    assert signal_number("", 15) == 15
+    assert signal_number("nope", 9) == 9
+}
+
+test "container config and state round-trip through atomic files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all(base)?
+        let config = ContainerConfig {
+            name: "demo",
+            image: "alpine:3.22",
+            argv: ["/bin/sh", "-c", "echo hi"],
+            env: ["PATH=/bin", "A=1"],
+            cwd: "/app",
+            hostname: "demo",
+            uid: 0,
+            gid: 0,
+            layout: "overlay",
+            rootfs: "/tmp/rootfs",
+            lower: "/tmp/lower",
+            upper: "/tmp/upper",
+            work: "/tmp/work",
+            stop_signal: "SIGTERM",
+        }
+        save_config(base, config)?
+        let got = read_config(base)?
+        assert got.name == "demo" && got.argv.len() == 3 && got.argv[2] == "echo hi"
+        assert got.layout == "overlay" && got.upper == "/tmp/upper"
+        save_state(base, ContainerState { status: "running", pid: 123, exit_code: 0, error: "" })?
+        let st = read_state(base)?
+        assert st.status == "running" && st.pid == 123
+        assert (try_read_pid("$base/missing")) is .None
+    }
+}
+
+test "durations parse into nanoseconds" {
+    assert parse_duration_ns("500ms")? == 500_000_000
+    assert parse_duration_ns("2s")? == 2_000_000_000
+    assert parse_duration_ns("1m")? == 60_000_000_000
+    assert parse_duration_ns("1h")? == 3_600_000_000_000
+    assert (try parse_duration_ns("bogus")) is .Err
+    assert (try parse_duration_ns("")) is .Err
+}
+
+test "container labels and health settings round-trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-label")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all(base)?
+        let labels: Map<str, str> = Map.new()
+        labels.insert("app", "web")
+        labels.insert("tier", "frontend")
+        let config = ContainerConfig {
+            name: "demo", image: "img", labels,
+            health_cmd: ["/bin/sh", "-c", "true"],
+            health_interval_ns: 100_000_000,
+            health_timeout_ns: 1_000_000_000,
+            health_retries: 2,
+        }
+        save_config(base, config)?
+        let got = read_config(base)?
+        assert (got.labels.get("app") ?? "") == "web"
+        assert (got.labels.get("tier") ?? "") == "frontend"
+        assert got.health_cmd.len() == 3 && got.health_cmd[2] == "true"
+        assert got.health_retries == 2
+    }
+}
+
+test "networks validate and round-trip metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-net")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all(base)?
+        assert (try validate_network_name("app_net")) is .Ok
+        assert (try validate_network_name("-bad")) is .Err
+        let labels: Map<str, str> = Map.new()
+        labels.insert("owner", "test")
+        let cfg = NetworkConfig { name: "app_net", id: network_id("app_net"), driver: "bridge", subnet: "10.20.0.0/16", gateway: "10.20.0.1", labels }
+        create_network(base, cfg)?
+        let found = find_network(base, "app_net") ?? fail runtime.Invalid { why: "missing network" }
+        assert found.id == network_id("app_net") && found.subnet == "10.20.0.0/16"
+        assert (found.labels.get("owner") ?? "") == "test"
+        assert network_exists(base, "bridge")
+        let dup = try { let _ = create_network(base, found)?; false } catch {
+            runtime.Invalid { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert dup
+        remove_network(base, "app_net", false)?
+        assert !network_exists(base, "app_net")
+    }
+}

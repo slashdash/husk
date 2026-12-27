@@ -1,0 +1,237 @@
+namespace runtime
+
+const TIOCGWINSZ: u64 = 0x5413
+const TIOCSWINSZ: u64 = 0x5414
+const TIOCSCTTY: u64 = 0x540E
+const TIOCSPTLCK: u64 = 0x40045431
+const TIOCGPTN: u64 = 0x80045430
+const O_RDWR: i32 = 2
+const O_NOCTTY: i32 = 0x100
+const O_CLOEXEC: i32 = 0x80000
+
+/// Allocate a pseudoterminal pair. The master is for the host/daemon proxy;
+/// the slave path is passed to the container process as its controlling tty.
+pub fn open_pty() -> (i32, i32, str)
+    needs { std.os.Libc, Linux }
+    fails { std.os.Errno }
+{
+    let mf = std.os.open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC, 0)?
+    let master = std.os.into_raw(move mf)
+    let unlock = std.os.SockValue { bytes: [0; 128] }
+    let _ = Linux.ioctl_raw(master, TIOCSPTLCK, mut unlock)?
+    let num = std.os.SockValue { bytes: [0; 128] }
+    let _ = Linux.ioctl_raw(master, TIOCGPTN, mut num)?
+    let n = num.load_u32_le(0)
+    let path = "/dev/pts/$n"
+    let sf = try { std.os.open(path, O_RDWR | O_NOCTTY | O_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => {
+            let _ = Linux.close(master)
+            fail std.os.Errno { code }
+        },
+    }
+    (master, std.os.into_raw(move sf), path)
+}
+
+pub fn pty_winsize(fd: i32) -> (u16, u16)
+    needs { std.os.Libc, Linux }
+    fails { std.os.Errno }
+{
+    let ws = std.os.SockValue { bytes: [0; 128] }
+    let _ = Linux.ioctl_raw(fd, TIOCGWINSZ, mut ws)?
+    let packed = ws.load_u32_le(0)
+    ((packed & 0xffff).to_u16(), ((packed >> 16) & 0xffff).to_u16())
+}
+
+pub fn set_pty_winsize(fd: i32, rows: u16, cols: u16)
+    needs { std.os.Libc, Linux }
+    fails { std.os.Errno }
+{
+    let ws = std.os.SockValue { bytes: [0; 128] }
+    ws.put_u32_le(0, rows.to_u32() | (cols.to_u32() << 16))
+    let _ = Linux.ioctl_raw(fd, TIOCSWINSZ, mut ws)?
+}
+
+/// Create a new session on `fd` and make it the controlling terminal.
+pub fn become_session_leader(fd: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.setsid()?
+    let _ = Linux.ioctl_arg(fd, TIOCSCTTY, 0)?
+}
+
+/// Resize `slave_path` (used by Docker's resize endpoints when the master is
+/// owned by another process).
+pub fn resize_pty_slave(slave_path: str, rows: u16, cols: u16) -> bool
+    needs { std.os.Libc, Linux }
+{
+    if rows == 0 && cols == 0 { return true }
+    let f = try { std.os.open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC, 0)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    let fd = std.os.into_raw(move f)
+    let ok = try { set_pty_winsize(fd, rows, cols)?; true } catch {
+        std.os.Errno { .. } => false,
+    }
+    let _ = Linux.close(fd)
+    ok
+}
+
+/// Poll two descriptors. Returns a bitmask: 1 for `a`, 2 for `b`, plus an
+/// error/hangup bit when either side closed. `timeout_ms` < 0 blocks forever.
+pub fn poll2(a: i32, a_events: i16, b: i32, b_events: i16, timeout_ms: i32) -> (bool, bool)
+    needs { Linux }
+{
+    let fds: [PollFd; 2] = [
+        PollFd { fd: a, events: a_events, revents: 0 },
+        PollFd { fd: b, events: b_events, revents: 0 },
+    ]
+    let _ = Linux.poll(mut fds, 2, timeout_ms) ?? 0
+    let ra = (fds[0].revents & 0x1f) != 0
+    let rb = (fds[1].revents & 0x1f) != 0
+    (ra, rb)
+}
+
+@derive(Copy)
+pub struct TtyMode {
+    pub saved: Termios = Termios { iflag: 0, oflag: 0, cflag: 0, lflag: 0, line: 0, cc: [0; 32], ispeed: 0, ospeed: 0 },
+    pub valid: bool = false,
+}
+
+/// Put a host terminal into raw mode, returning the previous settings.
+pub fn enter_raw(fd: i32) -> TtyMode needs { Linux } {
+    let input = Termios { iflag: 0, oflag: 0, cflag: 0, lflag: 0, line: 0, cc: [0; 32], ispeed: 0, ospeed: 0 }
+    let got = try {
+        let _ = Linux.tcgetattr(fd, mut input)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !got { return TtyMode {} }
+    let raw = input
+    Linux.cfmakeraw(mut raw)
+    let ok = try {
+        let _ = Linux.tcsetattr(fd, 0, mut raw)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    TtyMode { saved: input, valid: ok }
+}
+
+pub fn restore_raw(fd: i32, mode: TtyMode) needs { Linux } {
+    if !mode.valid { return }
+    let _ = try { let saved = mode.saved
+        Linux.tcsetattr(fd, 0, mut saved)?; true } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+pub fn write_all_fd(fd: i32, data: [u8]) -> bool needs { Linux } {
+    let off: u64 = 0
+    while off < data.len() {
+        let n = try { Linux.write(fd, data[off..data.len()])? } catch {
+            std.os.Errno { .. } => return false,
+        }
+        if n <= 0 { return false }
+        off += n.to_u64()
+    }
+    true
+}
+
+/// Pump bytes between a host/daemon side (`in_fd`/`out_fd`) and a pty master.
+/// `child_pid` > 0 is reaped when it exits; otherwise the pump ends when the
+/// master reaches EOF/EIO. Output is appended to `log_path` when non-empty.
+pub fn proxy_tty(master: i32, in_fd: i32, out_fd: i32, child_pid: i32, log_path: str, sync_resize: bool) -> i32
+    needs { Linux, std.os.Libc }
+{
+    let log_fd: i32 = if log_path != "" {
+        try {
+            let lf = std.os.open(log_path, 0x441 | std.os.o_nofollow(), 420)?
+            std.os.into_raw(move lf)
+        } catch {
+            std.os.Errno { .. } => -1,
+        }
+    } else { -1 }
+    defer {
+        if log_fd >= 0 { let _ = Linux.close(log_fd) }
+        let _ = Linux.close(master)
+    }
+    let reading = true
+    let exit_code: i32 = -1
+    let rows: u16 = 0
+    let cols: u16 = 0
+    loop {
+        if sync_resize && in_fd >= 0 {
+            let got = try { pty_winsize(in_fd)? } catch { std.os.Errno { .. } => (0u16, 0u16) }
+            if got.0 > 0 && got.1 > 0 && (got.0 != rows || got.1 != cols) {
+                rows = got.0
+                cols = got.1
+                let _ = try { set_pty_winsize(master, rows, cols)?; true } catch { std.os.Errno { .. } => false }
+            }
+        }
+        let watch_in = if reading && in_fd >= 0 { in_fd } else { -1 }
+        let (m_ready, i_ready) = poll2(master, 1, watch_in, 1, 50)
+        if i_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { Linux.read(in_fd, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                if !write_all_fd(master, buf[0..n.to_u64()]) { reading = false }
+            } else { reading = false }
+        }
+        if m_ready {
+            let buf: [u8; 4096] = [0; 4096]
+            let n = try { Linux.read(master, mut buf)? } catch { std.os.Errno { .. } => -1 }
+            if n > 0 {
+                let chunk = buf[0..n.to_u64()]
+                if out_fd >= 0 { let _ = write_all_fd(out_fd, chunk) }
+                if log_fd >= 0 { let _ = write_all_fd(log_fd, chunk) }
+            } else if n == 0 || child_pid <= 0 || exit_code >= 0 {
+                // EIO is normal once the slave side closes.
+                break
+            }
+        }
+        if child_pid > 0 && exit_code < 0 {
+            if try_wait_process(child_pid) is .Some(code) { exit_code = code }
+        }
+        if child_pid > 0 && exit_code >= 0 {
+            let (m2, _) = poll2(master, 1, -1, 0, 0)
+            if m2 {
+                let buf: [u8; 4096] = [0; 4096]
+                let n = try { Linux.read(master, mut buf)? } catch { std.os.Errno { .. } => -1 }
+                if n > 0 {
+                    let chunk = buf[0..n.to_u64()]
+                    if out_fd >= 0 { let _ = write_all_fd(out_fd, chunk) }
+                    if log_fd >= 0 { let _ = write_all_fd(log_fd, chunk) }
+                } else { break }
+            } else { break }
+        }
+    }
+    if child_pid > 0 && exit_code < 0 { exit_code = wait_process(child_pid) ?? 0 }
+    if exit_code < 0 { 0 } else { exit_code }
+}
+
+/// Make `fd` the controlling terminal for a new session and route stdio to it.
+pub fn adopt_tty(fd: i32) -> bool needs { Linux } {
+    set_signal_handlers([1, 2, 3, 20], 1)
+    let ok = try {
+        become_session_leader(fd)?
+        let _ = Linux.dup2(fd, 0)?
+        let _ = Linux.dup2(fd, 1)?
+        let _ = Linux.dup2(fd, 2)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if fd > 2 { let _ = Linux.close(fd) }
+    ok
+}
+
+pub fn make_fifo(path: str) -> bool needs { Linux } {
+    provide { std.mem.Arena } {
+        try {
+            let _ = Linux.mkfifo(std.ffi.CStr.from_str(path)?, 384)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+    }
+}

@@ -1,0 +1,57 @@
+namespace husk
+
+test "copy and build readers require real directory parents and preserve leaf links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, runtime.Linux } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "rootfs-links")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/root"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        write_atomic("$root/sub/Dockerfile", "FROM scratch\n")?
+        std.sys.Fs.symlink("sub", "$root/alias")?
+        assert bk_context_file(root, "sub/Dockerfile")? == "$root/sub/Dockerfile"
+        let candidate: Option<str> = try bk_context_file(root, "alias/Dockerfile")
+        let created: Option<()> = try check_parent_chain(root, "alias/file", true)
+        assert candidate is .None && created is .None
+        assert perform_copy_out(root, "/alias/Dockerfile", "$base/copied") != 0
+        assert perform_copy_out(root, "/alias", "$base/copied") == 0
+        assert std.sys.Fs.read_link("$base/copied")? == "sub"
+    }
+}
+
+test "rootfs path validation rejects traversal" {
+    assert container_rel("/a/b")? == "a/b"
+    assert container_rel("/")? == ""
+    let bad = try { let _ = container_rel("/../etc")?; false } catch { runtime.Invalid { .. } => true }
+    assert bad
+    let bad2 = try { let _ = container_rel("relative")?; false } catch { runtime.Invalid { .. } => true }
+    assert bad2
+}
+
+test "plain copy and diff work on an extracted rootfs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild } {
+        let base = try { std.os.temp_dir(std.sys.temp_dir(), "rootfstest")? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "temp")
+        }
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let root = "$base/root"
+        let old = "$base/old"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.write("$old/keep.txt", std.bytes.of_str("same"))?
+        try { std.os.link("$old/keep.txt", "$root/keep.txt")? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "$root/keep.txt") }
+        std.sys.Fs.write("$root/new.txt", std.bytes.of_str("new"))?
+        let config = ContainerConfig { name: "t", image: "img", layout: "extract", rootfs: root.clone() }
+        let host = "$base/out.txt"
+        assert copy_out_file(config, "/new.txt", host)
+        assert std.sys.Fs.read_text(host)? == "new"
+        std.sys.Fs.write("$base/in.txt", std.bytes.of_str("copied"))?
+        assert copy_in_file(config, "$base/in.txt", "/in.txt")
+        assert std.sys.Fs.read_text("$root/in.txt")? == "copied"
+        let changes = "$base/changes.json"
+        assert diff_rootfs(config, old, changes)
+        let text = std.sys.Fs.read_text(changes)?
+        assert text.contains("\"/new.txt\"")
+        assert text.contains("\"/in.txt\"")
+        assert !text.contains("keep.txt")
+    }
+}

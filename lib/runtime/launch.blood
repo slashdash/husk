@@ -1,0 +1,748 @@
+namespace runtime
+
+/// A bind mount to attach inside the container rootfs before pivot_root.
+@derive(std.Json)
+pub struct Mount {
+    pub source: str,
+    pub target: str,
+    pub read_only: bool = false,
+}
+
+/// Everything the launcher needs to start one container process.
+@derive(std.Json)
+pub struct Launch {
+    pub rootfs: str
+    pub cwd: str
+    pub argv: Vec<str>
+    pub env: Vec<str>
+    pub hostname: str
+    pub user: UserIds,
+    pub lower: str = "",
+    pub upper: str = "",
+    pub work: str = "",
+    pub pid_file: str = "",
+    pub ready_file: str = "",
+    pub network: str = "none",
+    pub bridge: str = "husk0",
+    pub veth_host: str = "",
+    pub veth_peer: str = "",
+    pub ip: str = "",
+    pub gateway: str = "10.88.0.1",
+    pub prefix: u8 = 16,
+    pub copy_resolv: bool = false,
+    pub resolv_conf: str = "",
+    pub network_gate: str = "",
+    pub shared_network: bool = false,
+    pub read_only: bool = false,
+    pub tty: bool = false,
+    pub tmpfs: Vec<str> = [],
+    pub mounts: Vec<Mount> = [],
+    pub cgroup: str = "",
+    pub seccomp_profile: str = "",
+    pub hosts_file: str = "",
+    pub ip6: str = "",
+    pub ip6_prefix: u8 = 64,
+    pub gateway6: str = "",
+    pub dns_proxy: bool = false,
+    pub dns_upstream: Vec<str> = [],
+}
+
+const SIG_BLOCK: i32 = 0;
+const SIG_SETMASK: i32 = 2;
+const WNOHANG: i32 = 1;
+const SFD_CLOEXEC: i32 = 0x80000;
+
+fn map_ids(name: str, id: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    write_control("/proc/$name", "0 $id 1\n")?
+}
+
+fn write_pid_file(path: str, pid: i32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    write_process_file(path, pid)?
+}
+
+fn write_ready_marker(path: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd = try {
+        std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC | std.os.o_nofollow(), 384)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    std.os.close_quiet(move fd)
+}
+
+pub fn close_inherited_except(preserve: i32) needs { Linux } {
+    // Best-effort: older kernels return ENOSYS; all sockets are also CLOEXEC.
+    if preserve > 3 {
+        let _ = Linux.close_range(3, (preserve - 1).to_u32(), 0) ?? 0
+        let _ = Linux.close_range((preserve + 1).to_u32(), 0xffffffff, 0) ?? 0
+    } else if preserve == 3 {
+        let _ = Linux.close_range(4, 0xffffffff, 0) ?? 0
+    } else {
+        let _ = Linux.close_range(3, 0xffffffff, 0) ?? 0
+    }
+}
+
+pub fn close_inherited_fds() needs { Linux } {
+    close_inherited_except(-1)
+}
+
+fn notify(fd: i32) needs { Linux } fails { std.os.Errno } {
+    if Linux.write(fd, b"x")? != 1 { fail std.os.Errno { code: std.os.EIO } }
+}
+
+fn wait_ready(fd: i32) needs { Linux } fails { std.os.Errno } {
+    let buf: [u8; 1] = [0; 1]
+    if Linux.read(fd, mut buf)? != 1 { fail std.os.Errno { code: std.os.EIO } }
+}
+
+fn enter_user_ns(fd: i32, rootless: bool) needs { Linux } fails { std.os.Errno } {
+    if rootless {
+        let _ = Linux.unshare(0x10000000)? // CLONE_NEWUSER
+        notify(fd)?
+        wait_ready(fd)?
+    }
+    let _ = Linux.close(fd)
+}
+
+fn run_helper(program: str, argv: Vec<str>) -> bool needs { Linux } {
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    if pid == 0 {
+        let code: i32 = try {
+            close_inherited_fds()
+            provide { std.mem.Arena } {
+                if argv.len() == 0 || argv.len() >= 1024 { fail std.os.Errno { code: std.os.EINVAL } }
+                let av = Argv { ptrs: [0; 1024] }
+                for i in 0..argv.len() {
+                    av.ptrs[i] = std.ffi.CStr.from_str(argv[i])?.as_ptr()
+                }
+                let _ = Linux.exec(std.ffi.CStr.from_str(program)?, mut av)?
+            }
+            127i32
+        } catch {
+            std.os.Errno { .. } => 127i32,
+            std.Malformed { .. } => 127i32,
+        }
+        Linux.quit(code)
+        return false
+    }
+    let code = reap(pid) ?? 1
+    code == 0
+}
+
+/// The parent writes or delegates the user namespace ID maps after the child
+/// has created the namespace and before it is allowed to unshare anything else.
+fn configure_child(pid: i32, fd: i32, uid: u32, gid: u32, map: IdMap)
+    needs { Linux, std.os.Libc } fails { std.os.Errno }
+{
+    defer { let _ = Linux.close(fd) }
+    wait_ready(fd)?
+    if map.use_helper {
+        let uid_args: Vec<str> = ["newuidmap", "$pid", "0", "$uid", "1", "1",
+            "${map.uid_start}", "${map.uid_count}"]
+        if !run_helper(map.uid_helper, uid_args) { fail std.os.Errno { code: std.os.EPERM } }
+        write_control("/proc/$pid/setgroups", "deny")?
+        let gid_args: Vec<str> = ["newgidmap", "$pid", "0", "$gid", "1", "1",
+            "${map.gid_start}", "${map.gid_count}"]
+        if !run_helper(map.gid_helper, gid_args) { fail std.os.Errno { code: std.os.EPERM } }
+    } else {
+        map_ids("$pid/uid_map", uid)?
+        write_control("/proc/$pid/setgroups", "deny")?
+        map_ids("$pid/gid_map", gid)?
+    }
+    notify(fd)?
+}
+
+fn decode_status(status: std.sys.SpawnStatus) -> i32 {
+    let signal = status.value & 127
+    if signal == 0 { (status.value >> 8) & 255 } else { 128 + signal }
+}
+
+fn reap(pid: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let _ = try { Linux.wait(pid, mut status, 0)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            },
+        }
+        return decode_status(status)
+    }
+}
+
+fn loopback() needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.socket(2, 2 | SOCK_CLOEXEC, 0)?
+    defer { let _ = Linux.close(fd) }
+    let req = Ifreq { name: [0; 16], flags: 0, other: [0; 22] }
+    req.name[0] = 'l'
+    req.name[1] = 'o'
+    let _ = Linux.ioctl(fd, 0x8913, mut req)?
+    req.flags |= 1
+    let _ = Linux.ioctl(fd, 0x8914, mut req)?
+}
+
+fn set_etc_mode(path: str) needs { Linux } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? return
+        let _ = Linux.chmod_path(cpath, 420) ?? 0
+    }
+}
+
+fn prepare_root(root: str, copy_resolv: bool, resolv_conf: str) needs { std.sys.Fs, Linux } fails { Invalid, std.sys.IoError } {
+    let dirs: Vec<str> = ["proc", "dev", "etc"]
+    for name in dirs {
+        let path = "$root/$name"
+        ensure_dir(path, "rootfs path is not a directory: /$name")?
+    }
+    let hosts = "$root/etc/hosts"
+    if !std.sys.Fs.exists(hosts)? {
+        std.sys.write_text(hosts, "127.0.0.1 localhost\n::1 localhost\n")?
+        set_etc_mode(hosts)
+    }
+    if resolv_conf != "" {
+        std.sys.write_text("$root/etc/resolv.conf", resolv_conf)?
+        set_etc_mode("$root/etc/resolv.conf")
+    } else if copy_resolv && (std.sys.Fs.exists("/etc/resolv.conf") ?? false) {
+        let text = std.sys.Fs.read_text("/etc/resolv.conf") ?? ""
+        if text != "" {
+            std.sys.Fs.write("$root/etc/resolv.conf", text.into_bytes().into_vec())?
+            set_etc_mode("$root/etc/resolv.conf")
+        }
+    }
+}
+
+fn ensure_mount_target(root: str, target: str, is_dir: bool)
+    needs { std.sys.Fs, std.os.Libc }
+    fails { Invalid, std.sys.IoError, std.os.Errno }
+{
+    let parts: Vec<str> = []
+    for part in target.split("/") {
+        if part == "" { continue }
+        if part == "." || part == ".." { fail Invalid { why: "invalid mount target: $target" } }
+        parts.push(part.clone())
+    }
+    if parts.len() == 0 { fail Invalid { why: "mount target cannot be /" } }
+    let base = root.clone()
+    for i in 0..parts.len() {
+        base.push("/${parts[i]}")
+        let last = i + 1 == parts.len()
+        if !last {
+            ensure_dir(base, "mount target parent is not a directory: $target")?
+        } else if is_dir {
+            ensure_dir(base, "mount target is not a directory: $target")?
+        } else {
+            if !(std.sys.Fs.exists(base)?) {
+                let fd = std.os.open(base, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 420)?
+                std.os.close_quiet(move fd)
+            } else if !(std.sys.Fs.stat(base)?.kind is .File) {
+                fail Invalid { why: "mount target is not a regular file: $target" }
+            }
+        }
+    }
+}
+
+fn mount_overlay(paths: OverlayPaths)
+    needs { Linux } fails { std.os.Errno, std.Malformed }
+{
+    provide { std.mem.Arena } {
+        let target = std.ffi.CStr.from_str(paths.rootfs)?
+        let options = std.ffi.CStr.from_str("lowerdir=${paths.lower},upperdir=${paths.upper},workdir=${paths.work},userxattr")?
+        let _ = Linux.mount(c"overlay", target, c"overlay", 0, options)?
+    }
+}
+
+fn enter_root(spec: Launch)
+    needs { Linux, std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.Malformed, Invalid, std.sys.IoError }
+{
+    let _ = Linux.mount(c"", c"/", c"", 0x44000, c"")? // MS_REC | MS_PRIVATE
+    let root = spec.rootfs.clone()
+    if spec.lower != "" {
+        mount_overlay(OverlayPaths {
+            rootfs: root.clone(),
+            lower: spec.lower.clone(),
+            upper: spec.upper.clone(),
+            work: spec.work.clone(),
+        })?
+    }
+    prepare_root(root, spec.copy_resolv, spec.resolv_conf)?
+    ensure_workdir(root, spec.cwd)?
+    for path in spec.tmpfs { ensure_workdir(root, path)? }
+    provide { std.mem.Arena } {
+        let dir = std.ffi.CStr.from_str(root)?
+        let _ = Linux.mount(dir, dir, c"", 4096, c"")?
+        let _ = Linux.chdir(dir)?
+        if spec.hosts_file != "" {
+            let host_src = std.ffi.CStr.from_str(spec.hosts_file)?
+            let _ = Linux.mount(host_src, c"etc/hosts", c"", 4096, c"")?
+        }
+        let _ = Linux.mount(c"proc", c"proc", c"proc", 14, c"")?
+        let _ = Linux.mount(c"tmpfs", c"dev", c"tmpfs", 2, c"mode=755,size=16m")?
+        let devices: Vec<str> = ["null", "zero", "random", "urandom", "full"]
+        for name in devices {
+            let dst = "dev/$name"
+            let fd = std.os.open(dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384)?
+            std.os.close_quiet(move fd)
+            let src = std.ffi.CStr.from_str("/$dst")?
+            let dest = std.ffi.CStr.from_str(dst)?
+            let _ = Linux.mount(src, dest, c"", 4096, c"")?
+        }
+        let _ = Linux.symlink(c"/proc/self/fd", c"dev/fd")?
+        let _ = Linux.symlink(c"/proc/self/fd/0", c"dev/stdin")?
+        let _ = Linux.symlink(c"/proc/self/fd/1", c"dev/stdout")?
+        let _ = Linux.symlink(c"/proc/self/fd/2", c"dev/stderr")?
+        for path in spec.tmpfs {
+            let rel = std.text.strip_prefix(path, "/") ?? fail Invalid { why: "tmpfs path must be absolute: $path" }
+            let _ = Linux.mount(c"tmpfs", std.ffi.CStr.from_str(rel)?, c"tmpfs", 2, c"mode=1777,size=64m")?
+        }
+        for m in spec.mounts {
+            if m.source == "" || !m.source.starts_with("/") {
+                fail Invalid { why: "mount source must be an absolute host path: ${m.source}" }
+            }
+            let source_stat = std.sys.Fs.stat(m.source)?
+            let is_dir = source_stat.kind is .Dir
+            if !is_dir && !(source_stat.kind is .File) {
+                fail Invalid { why: "unsupported mount source type: ${m.source}" }
+            }
+            ensure_mount_target(root, m.target, is_dir)?
+            let dest = "$root${m.target}"
+            let src = std.ffi.CStr.from_str(m.source)?
+            let dst = std.ffi.CStr.from_str(dest)?
+            let _ = Linux.mount(src, dst, c"", 4096, c"")?
+            // Never let a host bind mount contribute setuid binaries or device nodes.
+            let bind_flags: u64 = if m.read_only { 4135 } else { 4134 }
+            let _ = Linux.mount(src, dst, c"", bind_flags, c"")?
+        }
+        if spec.hostname != "" {
+            let host = std.ffi.CStr.from_str(spec.hostname)?
+            let _ = Linux.hostname(host, spec.hostname.len())?
+        }
+        // pivot_root(".", ".") followed by MNT_DETACH discards the old root.
+        let _ = Linux.pivot(155, c".", c".")?
+        let _ = Linux.detach(c".", 2)?
+        let _ = Linux.chdir(c"/")?
+        let cwd = std.ffi.CStr.from_str(spec.cwd)?
+        let _ = Linux.chdir(cwd)?
+        let root_flags: u64 = if spec.read_only { 4135 } else { 4134 }
+        let _ = Linux.mount(c"", c"/", c"", root_flags, c"")?
+        let _ = Linux.prctl(38, 1, 0, 0, 0)?
+        // SECBIT_NOROOT | SECBIT_NOROOT_LOCKED: root cannot reacquire caps on exec.
+        let _ = Linux.prctl(28, 3, 0, 0, 0)?
+    }
+}
+
+fn drop_user(ids: UserIds) needs { Linux } fails { std.os.Errno } {
+    // In a rootless user namespace setgroups is disabled; EPERM there is fine.
+    let _ = Linux.setgroups(0, .None) ?? 0i32
+    let _ = Linux.setgid(ids.gid)?
+    let _ = Linux.setuid(ids.uid)?
+}
+
+fn exec_process(argv: Vec<str>, env: Vec<str>) needs { Linux } fails { std.os.Errno, std.Malformed, Invalid } {
+    if argv.len() == 0 { fail Invalid { why: "no command specified" } }
+    if argv.len() >= 1024 { fail Invalid { why: "too many command arguments" } }
+    close_inherited_fds()
+    provide { std.mem.Arena } {
+        let _ = Linux.clearenv()?
+        for item in env {
+            let pair = item.split_once("=") ?? continue
+            let _ = Linux.setenv(std.ffi.CStr.from_str(pair.before)?, std.ffi.CStr.from_str(pair.after)?, 1)?
+        }
+        let args = Argv { ptrs: [0; 1024] }
+        for i in 0..argv.len() {
+            if argv[i] == "" { fail Invalid { why: "empty command argument" } }
+            args.ptrs[i] = std.ffi.CStr.from_str(argv[i])?.as_ptr()
+        }
+        let _ = Linux.exec(std.ffi.CStr.from_str(argv[0])?, mut args)?
+    }
+}
+
+fn block_container_signals() -> SigSet {
+    let mask = SigSet { words: [0; 16] }
+    // SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGTERM, SIGCHLD, SIGWINCH.
+    mask.words[0] |= 1u64 << 0
+    mask.words[0] |= 1u64 << 1
+    mask.words[0] |= 1u64 << 2
+    mask.words[0] |= 1u64 << 9
+    mask.words[0] |= 1u64 << 11
+    mask.words[0] |= 1u64 << 14
+    mask.words[0] |= 1u64 << 16
+    mask.words[0] |= 1u64 << 27
+    mask
+}
+
+/// PID 1 init: arms signal handling, completes the launcher readiness
+/// handshake, then forks the workload, reaps zombies, forwards signals, and
+/// exits with the workload's status. Readiness is published only after the
+/// signal mask/signalfd are installed because the kernel ignores default-action
+/// signals sent to a PID-namespace init before it has handlers.
+fn init_process(spec: Launch, sync_fd: i32) -> i32
+    needs { Linux, std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.Malformed, Invalid }
+{
+    let mask = block_container_signals()
+    let old = SigSet { words: [0; 16] }
+    let _ = Linux.sigprocmask(SIG_BLOCK, mut mask, mut old)?
+    let sfd = Linux.signalfd(-1, mut mask, SFD_CLOEXEC)?
+    let sent = Linux.write(sync_fd, b"r") ?? -1
+    let ack: [u8; 1] = [0; 1]
+    let acked = if sent == 1 { Linux.read(sync_fd, mut ack) ?? -1 } else { -1 }
+    let _ = Linux.close(sync_fd)
+    if sent != 1 || acked != 1 || ack[0] != 'x' { Linux.quit(126) }
+    let pid = Linux.fork()?
+    if pid == 0 {
+        let _ = Linux.close(sfd)
+        let empty = SigSet { words: [0; 16] }
+        let prev = SigSet { words: [0; 16] }
+        let _ = Linux.sigprocmask(SIG_SETMASK, mut empty, mut prev)?
+        drop_privileges(spec.user)?
+        install_seccomp_profile(spec.seccomp_profile)?
+        // The CLI ignores SIGPIPE and tty parents ignore terminal signals;
+        // a container workload expects the defaults.
+        set_signal_handlers([13, 1, 2, 3, 20], 0)
+        exec_process(spec.argv, spec.env)?
+        127
+    } else {
+        if spec.dns_proxy {
+            let _dns_pid = spawn_dns_proxy(spec.dns_upstream)?
+        }
+        let exit_code: i32 = 0
+        let done = false
+        loop {
+            // Drain every exited child, including orphans reparented to PID 1.
+            loop {
+                let status = std.sys.SpawnStatus { value: 0 }
+                let got = Linux.wait(-1, mut status, WNOHANG) ?? 0
+                if got <= 0 { break }
+                if got == pid {
+                    exit_code = decode_status(status)
+                    done = true
+                }
+            }
+            if done {
+                let _ = Linux.close(sfd)
+                return exit_code
+            }
+            let buf: [u8; 128] = [0; 128]
+            let n = Linux.read(sfd, mut buf) ?? 0
+            if n < 4 { continue }
+            let signo = read_u32(buf, 0)
+            if signo != 17 && signo <= 64 {
+                let _ = Linux.kill(pid, signo.to_i32()) ?? 0
+            }
+        }
+    }
+}
+
+fn open_cloexec_read(path: str) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    std.os.into_raw(move fd)
+}
+
+fn wait_for_gate(path: str) needs { std.sys.Fs, std.sys.SleepSys } fails { Invalid } {
+    let waited: u64 = 0
+    loop {
+        if std.sys.Fs.exists(path) ?? false { return }
+        if waited >= 5_000_000 { fail Invalid { why: "timed out waiting for container network setup" } }
+        let _ = std.sys.SleepSys.usleep(200)
+        waited += 200
+    }
+}
+
+fn validate_launch_spec(spec: Launch) fails { Invalid } {
+    if spec.rootfs == "" || !spec.rootfs.starts_with("/") {
+        fail Invalid { why: "rootfs must be an absolute path" }
+    }
+    if spec.cwd == "" || !spec.cwd.starts_with("/") { fail Invalid { why: "working directory must be absolute" } }
+    if spec.hostname.len() > 64 { fail Invalid { why: "hostname is too long" } }
+}
+
+priv fn child_main_mode(fd: i32, spec: Launch, rootless: bool, skip_user_ns: bool) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.SleepSys }
+    fails { std.os.Errno, std.Malformed, Invalid, std.sys.IoError }
+{
+    validate_launch_spec(spec)?
+    if spec.tty {
+        // The supervisor owns the controlling tty; the launcher must stay
+        // alive while the workload handles terminal-generated signals.
+        set_signal_handlers([1, 2, 3, 20], 1)
+    }
+    if skip_user_ns {
+        if fd >= 0 { let _ = Linux.close(fd) }
+    } else {
+        enter_user_ns(fd, rootless)?
+    }
+    close_inherited_fds()
+    if spec.cgroup != "" {
+        write_control("${spec.cgroup}/cgroup.procs", "${Linux.pid()}\n")?
+    }
+    // Mount, UTS, IPC and PID namespaces. Network is isolated (none), shared
+    // (host), or a new netns wired to a bridge with a veth pair. Rootless
+    // custom networks run in the shared hub user+network namespace, so their
+    // veths attach to the hub bridge; the per-container rootless helper still
+    // provides outbound/port networking on a second interface.
+    let bridged = spec.network == "bridge" && (!rootless || spec.shared_network)
+    let host_ns = if bridged { open_cloexec_read("/proc/self/ns/net")? } else { -1 }
+    if bridged {
+        if spec.shared_network && link_exists(spec.veth_host) {
+            let _ = delete_link(spec.veth_host)
+        }
+        create_veth(spec.veth_host, spec.veth_peer)?
+    }
+    let flags: i32 = 0x2c020000
+    if spec.network != "host" { flags |= 0x40000000 }
+    let _ = Linux.unshare(flags)?
+    if bridged {
+        let container_ns = open_cloexec_read("/proc/self/ns/net")?
+        let _ = Linux.setns(host_ns, 0x40000000)?
+        let _ = Linux.close(host_ns)
+        move_to_netns(spec.veth_peer, container_ns)?
+        set_master(spec.veth_host, spec.bridge)?
+        set_link_up(spec.veth_host)?
+        let _ = Linux.setns(container_ns, 0x40000000)?
+        let _ = Linux.close(container_ns)
+        set_link_up("lo")?
+        add_addr(spec.veth_peer, spec.ip, spec.prefix)?
+        if spec.ip6 != "" { add_addr6(spec.veth_peer, spec.ip6, spec.ip6_prefix)? }
+        set_link_up(spec.veth_peer)?
+        if !spec.shared_network {
+            add_default_route(spec.veth_peer, spec.gateway)?
+            if spec.ip6 != "" && spec.gateway6 != "" { add_default_route6(spec.veth_peer, spec.gateway6)? }
+        }
+    }
+    let sync = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Linux.pair(1, 0x80001, 0, mut sync) ?? fail std.os.Errno { code: std.os.EIO }
+    let pid = Linux.fork()?
+    if pid != 0 {
+        let _ = Linux.close(sync.write)
+        let _ = try {
+            if spec.pid_file != "" { write_pid_file(spec.pid_file, pid)? }
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = Linux.close(sync.read)
+                let _ = reap(pid) ?? 0
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        // Release the child only after the pidfile is pinned on the host.
+        let _ = Linux.write(sync.read, b"g") ?? 0
+        let ready: [u8; 1] = [0; 1]
+        let got = Linux.read(sync.read, mut ready) ?? -1
+        let ok = got == 1 && ready[0] == 'r'
+        if ok && spec.ready_file != "" {
+            let _ = try {
+                write_ready_marker(spec.ready_file)?
+                true
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let _ = Linux.write(sync.read, b"0") ?? 0
+                    let _ = Linux.close(sync.read)
+                    let _ = reap(pid) ?? 0
+                    fail std.sys.IoError { kind, path }
+                },
+            };
+        }
+        let _ = Linux.write(sync.read, if ok { b"x" } else { b"0" }) ?? 0
+        let _ = Linux.close(sync.read)
+        return reap(pid)?
+    }
+    let _ = Linux.close(sync.read)
+    let ready: [u8; 1] = [0; 1]
+    let n = Linux.read(sync.write, mut ready) ?? -1
+    if n != 1 { Linux.quit(126) }
+    if spec.network_gate != "" { wait_for_gate(spec.network_gate)? }
+    // slirp4netns configures IPv4 only; bring up the guest IPv6 address and
+    // route it uses (fd00::100/64 via fd00::2) while still privileged.
+    if spec.ip6 != "" && spec.network == "bridge" && link_exists("tap0") {
+        add_addr6("tap0", "fd00::100", 64)?
+        add_default_route6("tap0", "fd00::2")?
+    }
+    if spec.network != "host" && !bridged { loopback()? }
+    // Keep pivot_root private to PID 1 so the launcher can still publish the
+    // ready marker on the host path after the rootfs is fully mounted.
+    let _ = Linux.unshare(0x00020000)?
+    enter_root(spec)?
+    init_process(spec, sync.write)?
+}
+
+priv fn child_exit_code(fd: i32, spec: Launch, rootless: bool, skip_user_ns: bool) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.SleepSys, std.sys.Stdio }
+{
+    try {
+        child_main_mode(fd, spec, rootless, skip_user_ns)?
+    } catch {
+        Invalid { why } => { std.sys.Stdio.eprintln("husk: $why"); 126i32 },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("husk: container setup failed: errno $code")
+            126i32
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("husk: container setup failed: invalid string")
+            126i32
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("husk: container setup failed: $path: $kind")
+            126i32
+        },
+    }
+}
+
+/// Child entry used by the persistent rootless hub: the process already lives
+/// in the hub user+network namespace, so it only creates per-container
+/// namespaces and attaches its veth to the shared hub bridge.
+pub fn hub_child_main(spec: Launch) -> i32
+    needs { Linux, std.os.Libc, std.sys.Fs, std.sys.SleepSys }
+    fails { std.os.Errno, std.Malformed, Invalid, std.sys.IoError }
+{
+    child_main_mode(-1, spec, true, true)?
+}
+
+/// Fork the container launcher and return the host PID of its stage-2 process.
+/// Namespace setup and the container init happen asynchronously in that child.
+pub fn spawn(spec: Launch) -> i32
+    needs { Linux, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys }
+    fails { Invalid }
+{
+    validate_launch_spec(spec)?
+    let host_uid = Linux.uid()
+    let host_gid = Linux.gid()
+    let rootless = host_uid != 0
+    let mapping = if rootless { id_map() } else { IdMap {} }
+    check_mapped_ids(spec.user, rootless, mapping)?
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Linux.pair(1, 0x80001, 0, mut fds) ?? fail Invalid { why: "cannot create launcher socket" }
+    let pid = Linux.fork() ?? fail Invalid { why: "cannot fork container launcher" }
+    if pid == 0 {
+        let _ = Linux.close(fds.read)
+        Linux.quit(child_exit_code(fds.write, spec, rootless, false))
+    }
+    let _ = Linux.close(fds.write)
+    if rootless {
+        let setup = try configure_child(pid, fds.read, host_uid, host_gid, mapping)
+        if setup is .Err(e) {
+            let _ = reap(pid) ?? 0
+            fail Invalid { why: "user namespace setup failed: errno ${e.code}" }
+        }
+    } else {
+        let _ = Linux.close(fds.read)
+    }
+    pid
+}
+
+/// Wait for a process started with [[spawn]] or [[fork_process]] and return its
+/// exit status (128 + signal when killed by one).
+pub fn wait_process(pid: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    reap(pid)?
+}
+
+/// Non-blocking wait. Returns the exit status if the child already exited.
+pub fn try_wait_process(pid: i32) -> Option<i32> needs { Linux } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got = try { Linux.wait(pid, mut status, WNOHANG)? } catch {
+        std.os.Errno { .. } => return .None,
+    }
+    if got == 0 { return .None }
+    .Some(decode_status(status))
+}
+
+/// Foreground convenience: spawn and wait for the container.
+pub fn run(spec: Launch) -> i32
+    needs { Linux, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys }
+    fails { Invalid, std.os.Errno }
+{
+    let pid = spawn(spec)?
+    wait_process(pid)?
+}
+
+/// Terminate the current process immediately with `code` (no cleanups run).
+pub fn exit_process(code: i32) needs { Linux } {
+    Linux.quit(code)
+}
+
+/// Fork a child that can become a detached container supervisor.
+pub fn fork_process() -> i32 needs { Linux } fails { std.os.Errno } {
+    Linux.fork()?
+}
+
+/// Detach from the terminal and redirect stdio; stderr and stdout append to
+/// `log_path`, stdin comes from /dev/null.
+fn redirect_output(fd: i32) needs { Linux } fails { std.os.Errno } {
+    let _ = Linux.dup2(fd, 1)?
+    let _ = Linux.dup2(fd, 2)?
+    if fd > 2 { let _ = Linux.close(fd) }
+}
+
+pub fn detach_io(log_path: str) needs { Linux, std.os.Libc } fails { std.os.Errno } {
+    let _ = Linux.setsid()?
+    redirect_output(open_append(log_path)?)?
+    let zero = std.os.open("/dev/null", std.os.O_RDONLY, 0)?
+    let raw0 = std.os.into_raw(move zero)
+    let _ = Linux.dup2(raw0, 0)?
+    if raw0 > 2 { let _ = Linux.close(raw0) }
+}
+
+pub fn signal_process(pid: i32, sig: i32) -> bool needs { Linux } {
+    let ok = try {
+        let _ = Linux.kill(pid, sig)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    ok
+}
+
+pub fn process_alive(pid: i32) -> bool needs { Linux } {
+    if pid <= 0 { return false }
+    signal_process(pid, 0)
+}
+
+fn probe_child(fd: i32, paths: OverlayPaths, rootless: bool)
+    needs { Linux } fails { std.os.Errno, std.Malformed }
+{
+    enter_user_ns(fd, rootless)?
+    let _ = Linux.unshare(0x20000)? // CLONE_NEWNS
+    let _ = Linux.mount(c"", c"/", c"", 0x44000, c"")?
+    mount_overlay(paths)?
+}
+
+/// Probe whether this host can mount an overlay rootfs in the same namespace
+/// configuration the launcher will use. Leaves no mounted filesystem behind.
+pub fn overlay_supported(paths: OverlayPaths) -> bool
+    needs { Linux, std.os.Libc, std.sys.Fs }
+{
+    let host_uid = Linux.uid()
+    let host_gid = Linux.gid()
+    let rootless = host_uid != 0
+    let mapping = if rootless { id_map() } else { IdMap {} }
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = Linux.pair(1, 0x80001, 0, mut fds) ?? return false
+    let pid = try { Linux.fork()? } catch {
+        std.os.Errno { .. } => {
+            let _ = Linux.close(fds.read)
+            let _ = Linux.close(fds.write)
+            return false
+        },
+    }
+    if pid == 0 {
+        let _ = Linux.close(fds.read)
+        let ok = try {
+            probe_child(fds.write, paths, rootless)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        Linux.quit(if ok { 0i32 } else { 1i32 })
+    }
+    let _ = Linux.close(fds.write)
+    let setup_ok = true
+    if rootless {
+        let setup = try configure_child(pid, fds.read, host_uid, host_gid, mapping)
+        if setup is .Err(e) { setup_ok = false }
+    } else {
+        let _ = Linux.close(fds.read)
+    }
+    let code = reap(pid) ?? 1
+    setup_ok && code == 0
+}

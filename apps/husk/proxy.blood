@@ -1,0 +1,592 @@
+namespace husk
+
+struct ProxyRequest {
+    host: str = ""
+    path: str = ""
+    forwarded: Vec<u8> = []
+}
+
+fn request_host(header: str) -> str {
+    let trimmed = header.trim()
+    if trimmed.starts_with("[") {
+        let end = trimmed.split_once("]") ?? std.text.Pair { before: trimmed.clone(), after: "" }
+        return "${end.before}]"
+    }
+    let pair = trimmed.split_once(":") ?? std.text.Pair { before: trimmed.clone(), after: "" }
+    std.text.ascii_lower_str(pair.before)
+}
+
+fn parse_proxy_request(raw: [u8], header_end: u64, content_length: u64) -> Option<ProxyRequest> {
+    let head = std.text.from_utf8_slice(raw[0..header_end]) ?? return .None
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let first = lines[0].split_whitespace()
+    if first.len() < 2 { return .None }
+    let path = first[1].clone()
+    // Build a forwarded request with Connection: close so upstream replies end.
+    let out: Vec<u8> = []
+    out.push_str("${lines[0]}\r\n")
+    let host = ""
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        let pair = line.split_once(":") ?? continue
+        let key = std.text.ascii_lower_str(pair.before.trim())
+        if key == "connection" || key == "proxy-connection" || key == "keep-alive" { continue }
+        if key == "host" && host == "" { host = request_host(pair.after) }
+        out.push_str("$line\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    let body_start = header_end + 4
+    if content_length > 0 && raw.len() > body_start {
+        let avail = raw.len() - body_start
+        let take = if content_length < avail { content_length } else { avail }
+        out.push_bytes(raw[body_start..body_start + take])
+    }
+    .Some(ProxyRequest { host, path, forwarded: out })
+}
+
+const MAX_HEADER_BYTES: u64 = 65536
+const MAX_HEADER_LINES: u64 = 128
+const MAX_BODY_BYTES: u64 = 8388608
+const HEADER_TIMEOUT_NS: u64 = 30000000000
+const BODY_TIMEOUT_NS: u64 = 300000000000
+
+fn readable_until(fd: i32, deadline: u64) -> bool needs { runtime.Linux } {
+    let now = std.perf.now_ns()
+    if now >= deadline { return false }
+    let (ready, _) = runtime.poll2(fd, 1, -1, 0, ((deadline - now + 999999) / 1000000).to_i32())
+    ready
+}
+
+@derive(Copy)
+enum HeadScan {
+    Incomplete,
+    Complete { header_end: u64, clen: u64 },
+    HeaderTooLarge,
+    BodyTooLarge,
+    BadRequest,
+}
+
+enum ProxyRead {
+    Parsed { request: ProxyRequest },
+    BadRequest,
+    HeaderTooLarge,
+    BodyTooLarge,
+}
+
+fn scan_header_from(raw: Vec<u8>, previous: u64) -> HeadScan {
+    let view = raw.view_of()
+    let start = if previous > 3 { previous - 3 } else { 0 }
+    let found = find_header_end(view[start..view.len()])
+    if found < 0 {
+        if raw.len() >= MAX_HEADER_BYTES { return .HeaderTooLarge }
+        return .Incomplete
+    }
+    let header_end = start + found.to_u64()
+    if header_end + 4 > MAX_HEADER_BYTES { return .HeaderTooLarge }
+    let head = std.text.from_utf8_slice(view[0..header_end]) ?? return .BadRequest
+    let lines = head.split("\r\n")
+    if lines.len() > MAX_HEADER_LINES { return .HeaderTooLarge }
+    if lines.len() == 0 || !valid_request_line(lines[0]) { return .BadRequest }
+    let clen: u64 = 0
+    let seen_cl = false
+    let seen_host = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        let pair = line.split_once(":") ?? return .BadRequest
+        if !http.is_valid_header(pair.before, pair.after) { return .BadRequest }
+        let key = std.text.ascii_lower_str(pair.before)
+        let value = pair.after.trim()
+        if key == "host" {
+            if seen_host || !valid_host_header(value) { return .BadRequest }
+            seen_host = true
+        } else if key == "content-length" {
+            if seen_cl { return .BadRequest }
+            let n = http_length(value) ?? return .BadRequest
+            seen_cl = true
+            clen = n
+            if clen > MAX_BODY_BYTES { return .BodyTooLarge }
+        } else if key == "transfer-encoding" {
+            // Buffered forwarding supports Content-Length bodies only.
+            return .BadRequest
+        }
+    }
+    if !seen_host && lines[0].ends_with(" HTTP/1.1") { return .BadRequest }
+    .Complete { header_end, clen }
+}
+
+fn read_plain_request(fd: i32) -> ProxyRead
+    needs { runtime.Linux }
+{
+    let raw: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    let header_end: u64 = 0
+    let clen: u64 = 0
+    let have_head = false
+    let deadline = std.perf.now_ns() + HEADER_TIMEOUT_NS
+    loop {
+        if !readable_until(fd, deadline) { return .BadRequest }
+        let n = try { runtime.Linux.read(fd, mut buf)? } catch {
+            std.os.Errno { .. } => return .BadRequest,
+        }
+        if n <= 0 { return .BadRequest }
+        let previous = raw.len()
+        raw.push_bytes(buf[0..n.to_u64()])
+        if !have_head {
+            match scan_header_from(raw, previous) {
+                .Incomplete => continue,
+                .HeaderTooLarge => return .HeaderTooLarge,
+                .BodyTooLarge => return .BodyTooLarge,
+                .BadRequest => return .BadRequest,
+                .Complete { header_end: end, clen: body_len } => {
+                    header_end = end
+                    clen = body_len
+                    have_head = true
+                    deadline = std.perf.now_ns() + BODY_TIMEOUT_NS
+                },
+            }
+        }
+        if have_head && raw.len() >= header_end + 4 + clen {
+            let req = parse_proxy_request(raw.view_of(), header_end, clen) ?? return .BadRequest
+            return .Parsed { request: req }
+        }
+    }
+}
+
+fn backend_for_host(home: str, host: str, pick: u64) -> Option<str>
+    needs { std.sys.Fs, runtime.Linux }
+{
+    let targets: Vec<str> = []
+    for name in list_containers(home) ?? [] {
+        let dir = container_path(home, name)
+        let cfg = read_config(dir) ?? continue
+        let route_host = cfg.labels.get("husk.proxy.host") ?? ""
+        if route_host == "" { continue }
+        let matched = false
+        for candidate in route_host.split(",") {
+            if std.text.ascii_lower_str(candidate.trim()) == host { matched = true }
+        }
+        if !matched { continue }
+        let st = read_state(dir) ?? continue
+        if !(st.status == "running" || st.status == "starting" || st.status == "restarting") { continue }
+        if health_enabled(cfg) && read_health(dir).status == "unhealthy" { continue }
+        let target = cfg.labels.get("husk.proxy.target") ?? ""
+        if target == "" && cfg.ports.len() > 0 {
+            let spec = cfg.ports[0]
+            let pair = spec.split_once("/") ?? std.text.Pair { before: spec.clone(), after: "tcp" }
+            let hp = pair.before.split_once(":") ?? continue
+            target = "127.0.0.1:${hp.before}"
+        }
+        if target != "" { targets.push(target.clone()) }
+    }
+    if targets.len() == 0 { return .None }
+    let index = pick % targets.len()
+    .Some(targets[index].clone())
+}
+
+fn html_escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        else if c == '"' { out.push("&quot;") }
+        else if c < 128 { out.push_byte(c) }
+        else { out.push("?") }
+    }
+    out
+}
+
+fn dashboard_html(home: str) -> str needs { std.sys.Fs, runtime.Linux } {
+    let body = "<!doctype html><html><head><meta charset=\"utf-8\"><title>husk</title><style>body{font-family:system-ui,sans-serif;margin:2rem}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.35rem .6rem;text-align:left}code{background:#f3f3f3;padding:.1rem .3rem}</style></head><body><h1>husk dashboard</h1>"
+    body.push("<h2>Apps</h2><table><tr><th>App</th><th>Revision</th><th>Services</th></tr>")
+    let root = apps_root(home)
+    if std.sys.Fs.exists(root) ?? false {
+        for entry in std.sys.Fs.list(root) ?? [] {
+            if !entry.name.ends_with(".json") { continue }
+            let app = entry.name[0..entry.name.len() - 5].clone()
+            let state = read_deploy_state(home, app) ?? continue
+            let svcs: Vec<str> = []
+            for svc in state.services {
+                svcs.push("${html_escape(svc.name)}: ${html_escape(std.text.join(svc.containers, ", "))}")
+            }
+            body.push("<tr><td>${html_escape(state.name)}</td><td>${state.revision}</td><td>${std.text.join(svcs, "<br>")}</td></tr>")
+        }
+    }
+    body.push("</table><h2>Proxy routes</h2><table><tr><th>Container</th><th>Hosts</th><th>Target</th><th>Status</th><th>Health</th></tr>")
+    for name in list_containers(home) ?? [] {
+        let dir = container_path(home, name)
+        let cfg = read_config(dir) ?? continue
+        let route_host = cfg.labels.get("husk.proxy.host") ?? ""
+        if route_host == "" { continue }
+        let st = read_state(dir) ?? continue
+        let target = cfg.labels.get("husk.proxy.target") ?? ""
+        let health_text = if health_enabled(cfg) { read_health(dir).status } else { "-" }
+        body.push("<tr><td><code>${html_escape(name)}</code></td><td>${html_escape(route_host)}</td><td>${html_escape(target)}</td><td>${html_escape(st.status)}</td><td>${html_escape(health_text)}</td></tr>")
+    }
+    body.push("</table><h2>Containers</h2><table><tr><th>Name</th><th>Image</th><th>Status</th><th>Labels</th></tr>")
+    for name in list_containers(home) ?? [] {
+        let dir = container_path(home, name)
+        let cfg = read_config(dir) ?? continue
+        let st = read_state(dir) ?? continue
+        let labels_json = labels_json(cfg.labels)
+        body.push("<tr><td><code>${html_escape(name)}</code></td><td>${html_escape(cfg.image)}</td><td>${html_escape(st.status)}</td><td><code>${html_escape(labels_json)}</code></td></tr>")
+    }
+    body.push("</table></body></html>\n")
+    body
+}
+
+fn http_bytes(status: str, content_type: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+fn plain_response(status: str, move text: str) -> Vec<u8> {
+    let body = text.into_bytes()
+    http_bytes(status, "text/plain", body.view_of())
+}
+
+fn backends_connect(target: str) -> i32 needs { std.sys.Net, std.os.Libc } {
+    let addr = std.sys.SocketAddr.parse(target) ?? return -1
+    let fd = std.sys.Net.connect(addr, Option.None) ?? return -1
+    std.os.into_raw(move fd)
+}
+
+fn backend_chunk(fd: i32, mut buf: [u8]) -> u64 needs { runtime.Linux } {
+    if !readable_until(fd, std.perf.now_ns() + BODY_TIMEOUT_NS) { return 0 }
+    let n = runtime.Linux.read(fd, mut buf) ?? return 0
+    if n <= 0 { 0 } else { n.to_u64() }
+}
+
+/// Return the initial bytes and, for a live backend, the fd owned by the
+/// caller. Wait for that first read so empty responses still produce a 502.
+fn forward_to_backend(home: str, req: ProxyRequest, pick: u64) -> (Vec<u8>, i32)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, runtime.Linux }
+{
+    if req.path.starts_with("/_husk") {
+        let html = dashboard_html(home)
+        return (http_bytes("200 OK", "text/html; charset=utf-8", html), -1)
+    }
+    let target = backend_for_host(home, req.host, pick) ?? {
+        return (plain_response("502 Bad Gateway", "no backend for host ${req.host}\n"), -1)
+    }
+    let back = backends_connect(target)
+    if back < 0 {
+        return (plain_response("502 Bad Gateway", "backend unavailable: $target\n"), -1)
+    }
+    let buf: [u8; 16384] = [0; 16384]
+    let n = if runtime.write_all_fd(back, req.forwarded.view_of()) { backend_chunk(back, mut buf) } else { 0 }
+    if n == 0 {
+        let _ = runtime.Linux.close(back)
+        return (plain_response("502 Bad Gateway", "empty backend response\n"), -1)
+    }
+    let first: Vec<u8> = []
+    first.push_bytes(buf[0..n])
+    (first, back)
+}
+
+fn handle_plain_proxy(home: str, fd: i32, pick: u64)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, runtime.Linux }
+{
+    let req = match read_plain_request(fd) {
+        .Parsed { request } => request,
+        .BadRequest => {
+            let resp = plain_response("400 Bad Request", "bad request\n")
+            let _ = runtime.write_all_fd(fd, resp.view_of())
+            return
+        },
+        .HeaderTooLarge => {
+            let resp = plain_response("431 Request Header Fields Too Large", "request headers too large\n")
+            let _ = runtime.write_all_fd(fd, resp.view_of())
+            return
+        },
+        .BodyTooLarge => {
+            let resp = plain_response("413 Payload Too Large", "request body too large\n")
+            let _ = runtime.write_all_fd(fd, resp.view_of())
+            return
+        },
+    }
+    let (first, back) = forward_to_backend(home, req, pick)
+    defer { if back >= 0 { let _ = runtime.Linux.close(back) } }
+    if !runtime.write_all_fd(fd, first.view_of()) || back < 0 { return }
+    let buf: [u8; 16384] = [0; 16384]
+    loop {
+        let n = backend_chunk(back, mut buf)
+        if n == 0 || !runtime.write_all_fd(fd, buf[0..n]) { break }
+    }
+}
+
+// ---- TLS ----
+
+fn tls_accept(fd_raw: i32, cert_path: str, key_path: str, hosts: Vec<str>) -> Option<tls.io.Stream>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let seed_vec = std.sys.Random.bytes(32) ?? return .None
+    let seed_bytes = std.bytes.Bytes.from_vec(move seed_vec)
+    let seed = tls.array32(seed_bytes.view_of())
+    seed_bytes.zeroize()
+    let cert_text = std.sys.Fs.read_text(cert_path) ?? return .None
+    let key_text = std.sys.Fs.read_text(key_path) ?? return .None
+    let server = try {
+        let identity = tls.ServerIdentity.from_pem(cert_text, key_text, hosts.clone())?
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [identity],
+            fallback: Option.Some(0),
+            alpn: ["http/1.1"],
+        })?
+    } catch {
+        tls.ServerConfigError.BadPem | tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge |
+        tls.ServerConfigError.EncryptedKey | tls.ServerConfigError.UnsupportedKey |
+        tls.ServerConfigError.KeyMismatch | tls.ServerConfigError.BadChain { .. } |
+        tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => return .None,
+    }
+    let fd = std.os.from_raw(fd_raw)
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let hs = tls.io.Handshake.server(server, move fd, seed, std.sys.Clock.now() / 1_000_000, 5000)
+    server.close()
+    loop (cur: tls.io.Handshake = hs, left: u64 = 5000) {
+        if left == 0 {
+            cur.close()
+            return .None
+        }
+        let step = try { cur.drive(std.sys.Clock.now() / 1_000_000)? } catch {
+            tls.io.HandshakeError.Timeout | tls.io.HandshakeError.Io | tls.io.HandshakeError.Protocol => return .None,
+        }
+        match step {
+            tls.io.Drive.Open { stream } => return .Some(stream),
+            tls.io.Drive.Waiting { hs: next } => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            }
+        }
+    }
+}
+
+fn tls_send_chunk(move s: tls.io.Stream, data: [u8]) -> Option<tls.io.Stream>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    loop (cur: tls.io.Stream = s, off: u64 = 0, left: u64 = 5000) {
+        if left == 0 { cur.close(); return .None }
+        if off >= data.len() {
+            match cur.flush() {
+                .Done => return .Some(cur),
+                .Pending => { std.sys.Clock.sleep(std.time.millis(1)); continue(cur, off, left - 1) },
+                .Failed { .. } => { cur.close(); return .None },
+            }
+        }
+        let (next, flow) = cur.write(data[off..data.len()])
+        match flow {
+            tls.io.Flow.Moved { n } => continue(next, off + n, left),
+            tls.io.Flow.Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, off, left - 1)
+            },
+            tls.io.Flow.Ended => {
+                next.close()
+                return .None
+            },
+            tls.io.Flow.Failed { .. } => {
+                next.close()
+                return .None
+            },
+        }
+    }
+}
+
+fn tls_send_and_close(move s: tls.io.Stream, data: [u8])
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let done = tls_send_chunk(move s, data) ?? return
+    done.close_notify().close()
+}
+
+fn tls_forward(move s: tls.io.Stream, first: [u8], back: i32)
+    needs { std.sys.Net, std.sys.Clock, runtime.Linux }
+{
+    defer { if back >= 0 { let _ = runtime.Linux.close(back) } }
+    let start = tls_send_chunk(move s, first) ?? return
+    let buf: [u8; 16384] = [0; 16384]
+    loop (cur: tls.io.Stream = start) {
+        let n = if back >= 0 { backend_chunk(back, mut buf) } else { 0 }
+        if n == 0 { cur.close_notify().close(); return }
+        let next = tls_send_chunk(move cur, buf[0..n]) ?? return
+        continue(next)
+    }
+}
+
+fn handle_tls_proxy(home: str, fd_raw: i32, pick: u64, cert: str, key: str, hosts: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, runtime.Linux }
+{
+    let stream = tls_accept(fd_raw, cert, key, hosts) ?? return
+    let raw: Vec<u8> = []
+    let header_end: u64 = 0
+    let clen: u64 = 0
+    let have_head = false
+    let deadline = std.perf.now_ns() + HEADER_TIMEOUT_NS
+    loop (cur: tls.io.Stream = stream, left: u64 = 5000) {
+        if left == 0 || std.perf.now_ns() >= deadline {
+            cur.close_notify().close()
+            return
+        }
+        if have_head && raw.len() >= header_end + 4 + clen {
+            let req = parse_proxy_request(raw.view_of(), header_end, clen) ?? {
+                let resp = plain_response("400 Bad Request", "bad request\n")
+                tls_send_and_close(cur, resp.view_of())
+                return
+            }
+            let (first, back) = forward_to_backend(home, req, pick)
+            tls_forward(cur, first.view_of(), back)
+            return
+        }
+        let plain = std.bytes.Bytes.with_capacity(8192)
+        let (next, flow) = cur.read(mut plain)
+        match flow {
+            tls.io.Flow.Moved { .. } => {
+                let previous = raw.len()
+                raw.push_bytes(plain.view_of())
+                if !have_head {
+                    match scan_header_from(raw, previous) {
+                        .Incomplete => (),
+                        .HeaderTooLarge => {
+                            let resp = plain_response("431 Request Header Fields Too Large", "request headers too large\n")
+                            tls_send_and_close(next, resp.view_of())
+                            return
+                        },
+                        .BodyTooLarge => {
+                            let resp = plain_response("413 Payload Too Large", "request body too large\n")
+                            tls_send_and_close(next, resp.view_of())
+                            return
+                        },
+                        .BadRequest => {
+                            let resp = plain_response("400 Bad Request", "bad request\n")
+                            tls_send_and_close(next, resp.view_of())
+                            return
+                        },
+                        .Complete { header_end: end, clen: body_len } => {
+                            header_end = end
+                            clen = body_len
+                            have_head = true
+                            deadline = std.perf.now_ns() + BODY_TIMEOUT_NS
+                        },
+                    }
+                }
+                continue(next, left)
+            },
+            tls.io.Flow.Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            },
+            tls.io.Flow.Ended => {
+                next.close_notify().close()
+                return
+            },
+            tls.io.Flow.Failed { .. } => {
+                next.close()
+                return
+            },
+        }
+    }
+}
+
+fn proxy_accept_loop(home: str, listener: i32, tls_mode: bool, cert: str, key: str, hosts: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, runtime.Linux, std.sys.SleepSys }
+{
+    let pick: u64 = 0
+    // Listener children only serve connections. Linux reaps them immediately
+    // with explicit SIGCHLD=SIG_IGN; the parent still waits for its listeners.
+    let _ = runtime.Linux.signal(17, 1)
+    while true {
+        let addr = runtime.SockAddrUn { family: 0, path: [0; 108] }
+        let addr_len: u32 = 110
+        let raw = runtime.Linux.accept4(listener, mut addr, mut addr_len, runtime.SOCK_CLOEXEC) ?? continue
+        let pid = runtime.fork_process() ?? {
+            let _ = runtime.Linux.close(raw)
+            continue
+        }
+        if pid == 0 {
+            let _ = runtime.Linux.close(listener)
+            if tls_mode {
+                handle_tls_proxy(home, raw, pick, cert, key, hosts)
+            } else {
+                handle_plain_proxy(home, raw, pick)
+            }
+            let _ = runtime.Linux.close(raw)
+            runtime.exit_process(0)
+        }
+        pick += 1
+        let _ = runtime.Linux.close(raw)
+    }
+}
+
+pub fn cmd_proxy(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid }
+{
+    let home = required_home()?
+    let listen = ""
+    let tls_listen = ""
+    let cert = ""
+    let key = ""
+    let hosts: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "--listen" || token == "--tls-listen" || token == "--cert" || token == "--key" || token == "--tls-host" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: "missing value for $token" } }
+            let value = words[i + 1]
+            if token == "--listen" { listen = value.clone() }
+            else if token == "--tls-listen" { tls_listen = value.clone() }
+            else if token == "--cert" { cert = value.clone() }
+            else if token == "--key" { key = value.clone() }
+            else { hosts.push(value.clone()) }
+            i += 2
+            continue
+        }
+        if token.starts_with("--listen=") { listen = token[9..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--tls-listen=") { tls_listen = token[13..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--cert=") { cert = token[7..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--key=") { key = token[6..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--tls-host=") {
+            hosts.push(token[11..token.len()].clone()); i += 1; continue
+        }
+        fail runtime.Invalid { why: "unknown proxy option: $token" }
+    }
+    if hosts.len() == 0 { hosts.push("localhost") }
+    if listen == "" && tls_listen == "" { fail runtime.Invalid { why: "proxy needs --listen and/or --tls-listen" } }
+    if tls_listen != "" && (cert == "" || key == "") { fail runtime.Invalid { why: "TLS listener requires --cert and --key" } }
+    if listen != "" {
+        let addr = std.sys.SocketAddr.parse(listen) ?? fail runtime.Invalid { why: "invalid listen address: $listen" }
+        let lf = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? fail runtime.Invalid { why: "cannot listen on $listen" }
+        let listener = std.os.into_raw(move lf)
+        std.sys.Stdio.eprintln("husk proxy listening on http://$listen")
+        let pid = runtime.fork_process() ?? fail runtime.Invalid { why: "cannot fork proxy listener" }
+        if pid == 0 {
+            proxy_accept_loop(home, listener, false, cert, key, hosts)
+            runtime.exit_process(0)
+        }
+        let _ = runtime.Linux.close(listener)
+    }
+    if tls_listen != "" {
+        let addr = std.sys.SocketAddr.parse(tls_listen) ?? fail runtime.Invalid { why: "invalid tls listen address: $tls_listen" }
+        let lf = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? fail runtime.Invalid { why: "cannot listen TLS on $tls_listen" }
+        let listener = std.os.into_raw(move lf)
+        std.sys.Stdio.eprintln("husk proxy listening on https://$tls_listen")
+        let pid = runtime.fork_process() ?? fail runtime.Invalid { why: "cannot fork TLS proxy listener" }
+        if pid == 0 {
+            proxy_accept_loop(home, listener, true, cert, key, hosts)
+            runtime.exit_process(0)
+        }
+        let _ = runtime.Linux.close(listener)
+    }
+    // Reap listener children and stay alive until parent is terminated.
+    while true {
+        let st = std.sys.SpawnStatus { value: 0 }
+        let _ = try { let got = runtime.Linux.wait(-1, mut st, 0)?; got } catch { std.os.Errno { .. } => 0 }
+    }
+    0u8
+}

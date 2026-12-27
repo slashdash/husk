@@ -1,0 +1,10 @@
+Package {
+    name: "runtime"
+    version: "0.1.0"
+    src: "."
+    ffi: Ffi { symbols: ["socketpair", "read", "write", "fork", "waitpid", "execvp", "_exit", "unshare", "mount", "syscall", "umount2", "chdir", "clearenv", "setenv", "getuid", "getgid", "setgid", "setuid", "setgroups", "sethostname", "prctl", "socket", "ioctl", "close", "chmod", "lchown", "symlink", "signal", "kill", "setsid", "dup2", "sigprocmask", "signalfd", "setns", "chroot", "fchdir", "bind", "connect", "sendto", "recvfrom", "if_nametoindex", "capset", "getpid", "malloc", "free", "memcpy", "listen", "accept", "poll", "tcgetattr", "tcsetattr", "cfmakeraw", "mkfifo", "accept4", "close_range", "sendmsg", "recvmsg", "setsockopt"] }
+    deps: [
+        Dep { name: "bpack", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "oci" }
+    ]
+}

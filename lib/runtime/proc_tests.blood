@@ -1,0 +1,47 @@
+namespace runtime
+
+test "process identity detects stale starts and signals through a pinned pid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SleepSys, std.os.Libc, Linux } {
+        let fds = std.sys.PipePair { read: -1, write: -1 }
+        let _ = Linux.pair(1, 0x80001, 0, mut fds) ?? -1
+        let child = fork_process()?
+        if child == 0 {
+            let _ = Linux.close(fds.write)
+            let buf: [u8; 1] = [0; 1]
+            let _ = Linux.read(fds.read, mut buf) ?? 0
+            Linux.quit(0)
+            return
+        }
+        let _ = Linux.close(fds.read)
+        let target = capture_process(child)
+        assert target.pid == child && target.start > 0
+        assert process_alive_id(target)
+        let stale = ProcessId { pid: target.pid, start: target.start + 1, boot: target.boot.clone() }
+        assert !process_alive_id(stale)
+        assert !signal_process_id(stale, 9)
+        assert process_alive_id(target)
+        assert signal_process_id(target, 9)
+        let code = wait_process(child) ?? -1
+        assert code == 137
+        assert !process_alive_id(target)
+        let _ = Linux.close(fds.write)
+    }
+}
+
+test "process identity files round-trip and ignore legacy pid-only files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, Linux } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "runtime-proc")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let id = ProcessId { pid: 4242, start: 987654321, boot: "boot-id" }
+        let path = "$base/proc"
+        write_process_id_file(path, id)?
+        let got = read_process_file(path) ?? fail Invalid { why: "missing process id" }
+        assert got.pid == 4242 && got.start == 987654321 && got.boot == "boot-id"
+        std.sys.Fs.write("$base/legacy", std.bytes.of_str("123\n"))?
+        let old = read_process_file("$base/legacy") ?? fail Invalid { why: "missing legacy pid" }
+        assert old.pid == 123 && old.start == 0 && old.boot == ""
+        let own = capture_process(Linux.pid())
+        assert own.pid == Linux.pid() && own.start > 0
+        assert process_alive_id(own)
+    }
+}

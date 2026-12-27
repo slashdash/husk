@@ -1,0 +1,1348 @@
+namespace husk
+
+fn u8_status(code: i32) -> u8 {
+    if code < 0 { 1u8 } else if code > 255 { 255u8 } else { code.to_u8() }
+}
+
+fn remove_warn(target: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(target) ?? false) { return }
+    let _ = try { std.sys.Fs.remove_tree(target)? } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("husk: warning: cannot remove $path: $kind"),
+    }
+}
+
+fn remove_file_warn(target: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(target) ?? false) { return }
+    let _ = try { std.sys.Fs.remove(target)? } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("husk: warning: cannot remove $path: $kind"),
+    }
+}
+
+fn health_duration_ns(enabled: bool, raw: str, default_ns: u64) -> u64 fails { runtime.Invalid } {
+    if !enabled { return 0 }
+    if raw == "" { return default_ns }
+    parse_duration_ns(raw)?
+}
+
+fn bridge_host_key(config: ContainerConfig) -> str {
+    if config.network != "bridge" { return "" }
+    if config.network_name == "" || config.network_name == "bridge" { return "bridge" }
+    config.network_name.clone()
+}
+
+fn write_hosts_in_place(path: str, text: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd = try {
+        std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC | std.os.o_nofollow(), 420)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    defer std.os.close_quiet(move fd)
+    let bytes = std.bytes.of_str(text)
+    try { std.os.write_all(fd, bytes.view_of())? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+/// Network keys for a container: its primary bridge network plus every
+/// secondary attachment network.
+fn bridge_member_keys(config: ContainerConfig) -> Vec<str> {
+    let keys: Vec<str> = []
+    let primary = bridge_host_key(config)
+    if primary != "" { keys.push(primary) }
+    for att in config.attachments {
+        if att.network != "" && !keys.contains(att.network) { keys.push(att.network.clone()) }
+    }
+    keys
+}
+
+fn hosts_token(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= 32 || c == 127 || c == '#' { return false }
+    }
+    text != ""
+}
+
+fn hosts_line(ip: str, hostname: str, member: str) -> str {
+    if hosts_token(hostname) && hostname != "localhost" && hostname != member {
+        "$ip $hostname $member"
+    } else {
+        "$ip $member"
+    }
+}
+
+struct HostsTarget {
+    path: str
+    keys: Vec<str>
+}
+
+struct HostsEntry {
+    network: str
+    v4: str
+    v6: str
+}
+
+fn render_hosts(keys: Vec<str>, entries: Vec<HostsEntry>) -> str {
+    let text = "127.0.0.1 localhost\n::1 localhost\n"
+    for entry in entries {
+        if entry.v4 != "" && keys.contains(entry.network) { text.push(entry.v4) }
+    }
+    for entry in entries {
+        if entry.v6 != "" && keys.contains(entry.network) { text.push(entry.v6) }
+    }
+    text
+}
+
+/// Take one ordered snapshot. Keep only the addressing fields, not entire
+/// configs (which may include large profiles). Serialize in-place writers.
+fn sync_bridge_hosts(home: str) needs { std.sys.Fs, std.os.Libc } {
+    let guard = lock_file("$home/.hosts.lock") ?? return
+    defer std.os.close_quiet(move guard)
+    let targets: Vec<HostsTarget> = []
+    let entries: Vec<HostsEntry> = []
+    for name in list_containers(home) ?? [] {
+        if !hosts_token(name) { continue }
+        let dir = container_path(home, name)
+        let config = read_config(dir) ?? continue
+        let keys = bridge_member_keys(config)
+        if keys.len() == 0 { continue }
+        for key in keys {
+            let (ip, ip6, _) = container_network_address(config, key)
+            entries.push(HostsEntry {
+                network: key.clone(),
+                v4: if hosts_token(ip) { "${hosts_line(ip, config.hostname, name)}\n" } else { "" },
+                v6: if hosts_token(ip6) { "${hosts_line(ip6, config.hostname, name)}\n" } else { "" },
+            })
+        }
+        targets.push(HostsTarget { path: container_hosts_file(dir), keys })
+    }
+    // Single-network views partition the entries, so caching those views
+    // only costs linear space. Multi-network views can overlap arbitrarily.
+    let views: Map<str, str> = Map.new()
+    for target in targets {
+        let text = if target.keys.len() == 1 {
+            let key = target.keys[0]
+            views.get(key) ?? {
+                let rendered = render_hosts(target.keys, entries)
+                views.insert(key.clone(), rendered.clone())
+                rendered
+            }
+        } else {
+            render_hosts(target.keys, entries)
+        }
+        let _ = try {
+            write_hosts_in_place(target.path, text)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+fn sync_member_hosts(home: str, config: ContainerConfig) needs { std.sys.Fs, std.os.Libc } {
+    if config.network == "bridge" || config.attachments.len() > 0 || config.name == "" {
+        sync_bridge_hosts(home)
+    }
+}
+
+fn spec_for(dir: str, config: ContainerConfig, rootless: bool) -> runtime.Launch
+    needs { std.sys.Fs, std.sys.Env, runtime.Linux }
+{
+    let id = link_id(config.name)
+    let rootless_bridge = config.network == "bridge" && rootless
+    let rootless_shared = rootless_bridge && config.network_name != ""
+    let attachable_live = if rootless { rootless_bridge } else { config.network != "host" }
+    let rootless_resolv = rootless_resolv_conf_for(rootless_backend(), config)
+    let dns_proxy = config.network == "bridge"
+    let dns_upstream: Vec<str> = []
+    let resolv_conf = if rootless_bridge { rootless_resolv.clone() } else { "" }
+    if dns_proxy {
+        if rootless_bridge {
+            dns_upstream = resolv_nameservers(rootless_resolv)
+        } else {
+            dns_upstream = host_dns_upstream_servers()
+        }
+        if dns_upstream.len() > 0 {
+            resolv_conf = "nameserver 127.0.0.11\n"
+        } else {
+            dns_proxy = false
+        }
+    }
+    let launch_mounts: Vec<runtime.Mount> = []
+    for m in config.mounts {
+        launch_mounts.push(runtime.Mount { source: m.source.clone(), target: m.target.clone(), read_only: m.read_only })
+    }
+    runtime.Launch {
+        rootfs: config.rootfs.clone(),
+        cwd: config.cwd.clone(),
+        argv: config.argv.clone(),
+        env: config.env.clone(),
+        hostname: config.hostname.clone(),
+        user: runtime.UserIds { uid: config.uid, gid: config.gid },
+        lower: config.lower.clone(),
+        upper: config.upper.clone(),
+        work: config.work.clone(),
+        pid_file: container_pidfile(dir),
+        ready_file: container_ready_file(dir),
+        network: config.network.clone(),
+        bridge: if config.network_bridge != "" { config.network_bridge.clone() } else { "husk0" },
+        gateway: if config.network_gateway != "" { config.network_gateway.clone() } else { "10.88.0.1" },
+        prefix: if config.network_prefix != 0 { config.network_prefix } else { 16u8 },
+        veth_host: "bh$id",
+        veth_peer: if rootless_shared { "eth0" } else { "bc$id" },
+        ip: config.ip.clone(),
+        copy_resolv: config.network != "none" && !rootless_bridge && !dns_proxy,
+        resolv_conf: resolv_conf.clone(),
+        network_gate: if rootless_bridge || (config.attachments.len() > 0 && attachable_live) { container_network_gate(dir) } else { "" },
+        shared_network: rootless_shared,
+        read_only: config.read_only,
+        tty: config.tty,
+        tmpfs: config.tmpfs.clone(),
+        mounts: launch_mounts,
+        cgroup: if has_config_limits(config) { cgroup_path(config.name) } else { "" },
+        seccomp_profile: config.seccomp_profile.clone(),
+        hosts_file: if config.network == "bridge" { container_hosts_file(dir) } else { "" },
+        ip6: config.ip6.clone(),
+        ip6_prefix: 64,
+        gateway6: config.network_ip6_gateway.clone(),
+        dns_proxy,
+        dns_upstream,
+    }
+}
+
+fn resolve_seccomp_profile(raw: str) -> str
+    needs { std.sys.Fs }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let value = raw.trim()
+    if value == "" || value == "default" { return "" }
+    if value == "unconfined" { return "unconfined" }
+    let text = if value.starts_with("{") {
+        value.clone()
+    } else {
+        let path = std.sys.Fs.resolve(value)?
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576)?
+        try { data.into_str()? } catch {
+            std.Malformed { .. } => fail runtime.Invalid { why: "seccomp profile is not valid UTF-8" },
+        }
+    }
+    if !runtime.seccomp_profile_valid(text) { fail runtime.Invalid { why: "invalid seccomp profile" } }
+    text
+}
+
+pub fn create_container(home: str, store: str, opts: RunOptions) -> ContainerConfig
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux }
+    fails { oci.Invalid, runtime.Invalid, std.Malformed, std.sys.IoError }
+{
+    let create_guard = create_lock(home)?
+    defer std.os.close_quiet(move create_guard)
+    cleanup_stale_aliases(home)
+    std.sys.Fs.make_dir_all(containers_root(home))?
+    let name = if opts.name != "" {
+        validate_container_name(opts.name)?
+        opts.name.clone()
+    } else {
+        generate_container_name(home)?
+    }
+    let root = runtime.Linux.uid() == 0
+    let custom_network = opts.network != "" && opts.network != "none" && opts.network != "host" && opts.network != "bridge"
+    if custom_network && !network_exists(home, opts.network) {
+        fail runtime.Invalid { why: "network ${opts.network} not found" }
+    }
+    let network = resolve_network(if custom_network { "bridge" } else { opts.network.clone() }, root)?
+    if network == "bridge" && !root && rootless_backend() == "" {
+        fail runtime.Invalid { why: "rootless bridge networking requires pasta (passt) or slirp4netns; install one or use --network host or none" }
+    }
+    let ports = normalize_ports(opts.ports)?
+    if network != "bridge" && ports.len() > 0 {
+        fail runtime.Invalid { why: "-p/--publish requires --network bridge" }
+    }
+    if root {
+        for spec in ports {
+            let pm = parse_port(spec)?
+            if pm.host_ip.contains(":") { fail runtime.Invalid { why: "IPv6 host port binding requires rootless pasta" } }
+        }
+    }
+    let ip = ""
+    let ip6 = ""
+    let network_bridge = ""
+    let network_gateway = ""
+    let network_subnet = ""
+    let network_prefix: u8 = 16
+    let network_ip6_subnet = ""
+    let network_ip6_gateway = ""
+    if network == "bridge" {
+        if custom_network {
+            let net = find_network(home, opts.network) ?? fail runtime.Invalid { why: "network ${opts.network} not found" }
+            if !root && net.subnet == "10.0.2.0/24" {
+                fail runtime.Invalid { why: "rootless custom network subnet 10.0.2.0/24 conflicts with the rootless helper subnet" }
+            }
+            let parsed = parse_cidr(net.subnet) ?? fail runtime.Invalid { why: "invalid network subnet: ${net.subnet}" }
+            network_gateway = net.gateway.clone()
+            network_subnet = net.subnet.clone()
+            network_prefix = parsed.4
+            network_bridge = network_bridge_name(net.id)
+            ip = allocate_network_ip(home, net) ?? fail runtime.Invalid { why: "no free IP address in network ${opts.network}" }
+            if ipv6_available() && ip != "" {
+                ip6 = ipv6_for_ipv4(net.subnet, ip)
+                network_ip6_subnet = if net.ip6_subnet != "" { net.ip6_subnet.clone() } else { ipv6_subnet_for_v4(net.subnet) }
+                network_ip6_gateway = if net.ip6_gateway != "" { net.ip6_gateway.clone() } else { ipv6_gateway_for_v4(net.subnet) }
+            }
+        } else if root {
+            ip = allocate_ip(home)?
+            let defnet = builtin_network_config("bridge")
+            if ipv6_available() && ip != "" {
+                ip6 = ipv6_for_ipv4(defnet.subnet, ip)
+                network_ip6_subnet = defnet.ip6_subnet.clone()
+                network_ip6_gateway = defnet.ip6_gateway.clone()
+            }
+        } else {
+            let defnet = builtin_network_config("bridge")
+            let parsed = parse_cidr(defnet.subnet) ?? fail runtime.Invalid { why: "invalid default bridge subnet" }
+            network_gateway = defnet.gateway.clone()
+            network_subnet = defnet.subnet.clone()
+            network_prefix = parsed.4
+            network_bridge = network_bridge_name(defnet.id)
+            ip = allocate_network_ip(home, defnet) ?? fail runtime.Invalid { why: "no free IP address on default rootless bridge" }
+            if ipv6_available() && ip != "" {
+                ip6 = ipv6_for_ipv4(defnet.subnet, ip)
+                network_ip6_subnet = if defnet.ip6_subnet != "" { defnet.ip6_subnet.clone() } else { ipv6_subnet_for_v4(defnet.subnet) }
+                network_ip6_gateway = if defnet.ip6_gateway != "" { defnet.ip6_gateway.clone() } else { ipv6_gateway_for_v4(defnet.subnet) }
+            }
+        }
+    }
+    let _ = parse_limits_ext(LimitSpec { memory: opts.memory.clone(), cpus: opts.cpus.clone(), pids: opts.pids_limit.clone(), memory_swap: opts.memory_swap.clone(), cpu_shares: opts.cpu_shares.clone(), cpuset_cpus: opts.cpuset_cpus.clone(), cpuset_mems: opts.cpuset_mems.clone(), blkio_weight: opts.blkio_weight.clone() })?
+    let labels = opts.labels.clone()
+    let log_driver_raw = std.text.ascii_lower_str(opts.log_driver.trim())
+    let log_driver = if log_driver_raw == "" { "json-file" } else { log_driver_raw }
+    if log_driver != "json-file" && log_driver != "local" && log_driver != "none" {
+        fail runtime.Invalid { why: "unsupported log driver: $log_driver (supported: json-file, local, none)" }
+    }
+    let log_max_raw = opts.log_config.get("max-size") ?? (std.sys.Env.var("HUSK_LOG_MAX_BYTES") ?? "")
+    let log_max_bytes: u64 = if log_max_raw == "" {
+        10_485_760
+    } else if log_max_raw.trim() == "0" {
+        0
+    } else {
+        parse_size(log_max_raw)?
+    }
+    let max_file_raw = opts.log_config.get("max-file") ?? ""
+    let log_max_files: u64 = if max_file_raw != "" {
+        let n = std.text.parse_u64(max_file_raw.trim()) ?? fail runtime.Invalid { why: "invalid log max-file: $max_file_raw" }
+        if n == 0 || n > 1000 { fail runtime.Invalid { why: "log max-file must be between 1 and 1000" } }
+        n
+    } else { 1 }
+    let log_options = opts.log_config.clone()
+    let health_cmd: Vec<str> = if opts.health_argv.len() > 0 {
+        opts.health_argv.clone()
+    } else if opts.health_cmd != "" {
+        ["/bin/sh", "-c", opts.health_cmd.clone()]
+    } else { [] }
+    let health_enabled = health_cmd.len() > 0
+    let health_interval_ns = health_duration_ns(health_enabled, opts.health_interval, 30_000_000_000)?
+    let health_timeout_ns = health_duration_ns(health_enabled, opts.health_timeout, 30_000_000_000)?
+    let health_start_ns = health_duration_ns(health_enabled, opts.health_start, 0)?
+    let health_retries: u64 = if !health_enabled {
+        0
+    } else if opts.health_retries != "" {
+        let n = std.text.parse_u64(opts.health_retries.trim()) ?? fail runtime.Invalid { why: "invalid health retries: ${opts.health_retries}" }
+        if n == 0 { fail runtime.Invalid { why: "health retries must be positive" } }
+        n
+    } else { 3 }
+    for path in opts.tmpfs {
+        if path == "/" || !path.starts_with("/") || path.split("/").contains("..") {
+            fail runtime.Invalid { why: "invalid tmpfs path: $path" }
+        }
+    }
+    let parsed_mounts = parse_mounts(opts.volume_specs, opts.mount_specs)?
+    let (restart_policy, restart_max) = parse_restart_policy(opts.restart)?
+    if opts.auto_remove && restart_policy != "no" {
+        fail runtime.Invalid { why: "conflicting options: --rm and --restart are not allowed together" }
+    }
+    let dir = container_path(home, name)
+    if std.sys.Fs.exists(dir) ?? false { fail runtime.Invalid { why: "container already exists: $name" } }
+    std.sys.Fs.make_dir_all(dir)?
+    let keep_dir = false
+    defer { if !keep_dir { remove_warn(dir) } }
+    let requested = (std.sys.Env.var("HUSK_ROOTFS") ?? "") != "extract"
+    let prepared = bpack.prepare_run(store, opts.image, opts.authfile, opts.pull, dir, requested)?
+    if requested && prepared.lower != "" {
+        let cache_key = "${runtime.Linux.uid()}-$store"
+        let cache_file = "$home/overlay_probe"
+        let cached = (std.sys.Fs.read_text(cache_file) ?? "") == cache_key
+        let works = if cached {
+            true
+        } else {
+            let probe = "$dir/probe"
+            std.sys.Fs.make_dir_all("$probe/merged")?
+            std.sys.Fs.make_dir_all("$probe/upper")?
+            std.sys.Fs.make_dir_all("$probe/work")?
+            let ok = runtime.overlay_supported(runtime.OverlayPaths {
+                rootfs: "$probe/merged",
+                lower: prepared.lower.clone(),
+                upper: "$probe/upper",
+                work: "$probe/work",
+            })
+            remove_warn(probe)
+            if ok {
+                let _ = try {
+                    std.sys.Fs.write(cache_file, cache_key.into_bytes().into_vec())?
+                } catch {
+                    std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("husk: warning: cannot cache overlay probe: $path: $kind"),
+                }
+            }
+            ok
+        }
+        if !works {
+            remove_warn(prepared.rootfs)
+            remove_warn(prepared.upper)
+            remove_warn(prepared.work)
+            prepared = bpack.prepare_run(store, opts.image, opts.authfile, opts.pull, dir, false)?
+        }
+    }
+    let layout = if prepared.lower != "" { "overlay" } else { "extract" }
+    let metadata_root = if layout == "overlay" { prepared.lower.clone() } else { prepared.rootfs.clone() }
+    let argv = runtime.resolve_argv(prepared.config, opts.command)
+    if argv.len() == 0 { fail runtime.Invalid { why: "no command specified: image has no Cmd or Entrypoint" } }
+    let cwd = if opts.workdir != "" { opts.workdir.clone() } else { prepared.config.working_dir.clone() }
+    if layout == "extract" { runtime.ensure_workdir(prepared.rootfs, cwd)? }
+    let user = runtime.parse_user(metadata_root, prepared.config.user)?
+    runtime.check_mapped_ids(user, !root, runtime.id_map())?
+    let base_env = runtime.ensure_path(prepared.config.env)
+    let env = runtime.merge_env(base_env, opts.env)
+    let mount_specs: Vec<MountSpec> = parsed_mounts.clone()
+    for target in prepared.config.volumes {
+        let covered = for m in mount_specs { if m.target == target { break true } } else { false }
+        if covered { continue }
+        mount_specs.push(MountSpec { kind: "volume", name: "", source: "", target: target.clone(), read_only: false, anonymous: true })
+    }
+    let mounts = materialize_mounts(home, mount_specs, root, user.uid, user.gid)?
+    let seccomp_profile = resolve_seccomp_profile(opts.seccomp_profile)?
+    let shared_bridge_name = if custom_network { opts.network.clone() } else if network == "bridge" && !root { "bridge" } else { "" }
+    let config = ContainerConfig {
+        name: name.clone(),
+        image: opts.image.clone(),
+        argv,
+        env,
+        cwd: cwd.clone(),
+        hostname: opts.hostname.clone(),
+        uid: user.uid,
+        gid: user.gid,
+        layout: layout.clone(),
+        rootfs: prepared.rootfs.clone(),
+        lower: prepared.lower.clone(),
+        upper: prepared.upper.clone(),
+        work: prepared.work.clone(),
+        stop_signal: prepared.config.stop_signal.clone(),
+        network: network.clone(),
+        ip: ip.clone(),
+        ip6: ip6.clone(),
+        ports,
+        read_only: opts.read_only,
+        auto_remove: opts.auto_remove,
+        tty: opts.tty,
+        stdin_open: opts.stdin_open,
+        restart_policy: restart_policy.clone(),
+        restart_max,
+        tmpfs: opts.tmpfs.clone(),
+        mounts,
+        memory: opts.memory.clone(),
+        cpus: opts.cpus.clone(),
+        pids_limit: opts.pids_limit.clone(),
+        memory_swap: opts.memory_swap.clone(),
+        cpu_shares: opts.cpu_shares.clone(),
+        cpuset_cpus: opts.cpuset_cpus.clone(),
+        cpuset_mems: opts.cpuset_mems.clone(),
+        blkio_weight: opts.blkio_weight.clone(),
+        labels,
+        health_cmd,
+        health_interval_ns,
+        health_timeout_ns,
+        health_retries,
+        health_start_ns,
+        network_name: shared_bridge_name.clone(),
+        networks: if shared_bridge_name != "" { [shared_bridge_name.clone()] } else { [] },
+        network_bridge,
+        network_gateway,
+        network_subnet,
+        network_prefix,
+        network_ip6_subnet,
+        network_ip6_gateway,
+        log_max_bytes,
+        log_driver,
+        log_max_files,
+        log_options,
+        seccomp_profile,
+    }
+    save_config(dir, config)?
+    save_state(dir, ContainerState { status: "created", pid: 0, exit_code: 0, error: "" })?
+    sync_member_hosts(home, config)
+    std.sys.Fs.write(container_log(dir), [])?
+    emit_event(home, Event { kind: "container", action: "create", id: config.name.clone(), attributes: container_attrs(config.name, config.image), labels: config.labels.clone() })
+    keep_dir = true
+    config
+}
+
+fn record_exit(dir: str, code: i32, error: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let prev = read_state(dir) ?? ContainerState {}
+    let state = ContainerState { status: "exited", pid: 0, exit_code: code.to_i64(), error: error.clone(), restart_count: prev.restart_count }
+    let _ = try { save_state(dir, state)? } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("husk: warning: cannot save state for $path: $kind"),
+    }
+    runtime.remove_process_files(container_pidfile(dir))
+    let _ = try { std.sys.Fs.remove(container_ready_file(dir))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn abort_start(stage2: i32, target: runtime.ProcessId, hub_conn: i32) -> i32
+    needs { runtime.Linux, std.sys.Fs }
+{
+    if target.pid > 0 { let _ = runtime.signal_process_id(target, 9) }
+    if stage2 <= 0 && hub_conn >= 0 { return runtime.hub_wait(hub_conn) }
+    if stage2 > 0 { return runtime.wait_process(stage2) ?? 0 }
+    0
+}
+
+fn supervise_inner(home: str, dir: str, config: ContainerConfig) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.os.Errno, std.sys.IoError }
+{
+    let pidfile = container_pidfile(dir)
+    let rootless = runtime.Linux.uid() != 0
+    let rootless_bridge = config.network == "bridge" && rootless
+    let rootless_shared = rootless_bridge && config.network_name != ""
+    if config.network == "bridge" && !rootless { network_setup(dir, config)? }
+    defer { if config.network == "bridge" { network_cleanup(dir, config) } }
+    remove_file_warn(container_network_gate(dir))
+    let attachable_live = if rootless { rootless_bridge } else { config.network != "host" }
+    let use_cgroup = has_config_limits(config)
+    if use_cgroup { cgroup_setup(config.name, parse_limits_ext(LimitSpec { memory: config.memory.clone(), cpus: config.cpus.clone(), pids: config.pids_limit.clone(), memory_swap: config.memory_swap.clone(), cpu_shares: config.cpu_shares.clone(), cpuset_cpus: config.cpuset_cpus.clone(), cpuset_mems: config.cpuset_mems.clone(), blkio_weight: config.blkio_weight.clone() })?)? }
+    defer { if use_cgroup { cgroup_cleanup(config.name) } }
+    let spec = spec_for(dir, config, rootless)
+    let has_ready_file = spec.ready_file != ""
+    let stage2: i32 = -1
+    let hub_conn: i32 = -1
+    let container = runtime.ProcessId {}
+    if rootless_shared {
+        hub_conn = runtime.hub_spawn(home, spec, runtime.Linux.pid())?
+        container = runtime.read_process_file(pidfile) ?? {
+            let _ = runtime.hub_wait(hub_conn)
+            fail runtime.Invalid { why: "rootless hub container did not write pidfile" }
+        }
+    } else {
+        stage2 = runtime.spawn(spec)?
+        let waited: u64 = 0
+        loop {
+            if runtime.read_process_file(pidfile) is .Some(id) { container = id; break }
+            if runtime.try_wait_process(stage2) is .Some(code) { return code }
+            if waited >= 10_000_000 {
+                let _ = runtime.signal_process(stage2, 9)
+                let code = runtime.wait_process(stage2)?
+                return code
+            }
+            let _ = std.sys.SleepSys.usleep(200)
+            waited += 200
+        }
+    }
+    let container_pid = container.pid.to_i64()
+    if rootless_bridge {
+        let _ = try {
+            rootless_network_start(dir, config, container_pid.to_i32())?
+            true
+        } catch {
+            runtime.Invalid { why } => {
+                let _ = abort_start(stage2, container, hub_conn)
+                fail runtime.Invalid { why: why.clone() }
+            },
+        };
+    }
+    if attachable_live && config.attachments.len() > 0 {
+        let err = ""
+        let ok = try {
+            attach_config_attachments(home, container_pid.to_i32(), config, rootless)?
+            true
+        } catch { runtime.Invalid { why } => { err = why.clone(); false } }
+        if !ok {
+            let _ = abort_start(stage2, container, hub_conn)
+            fail runtime.Invalid { why: err }
+        }
+    }
+    let gate_expected = rootless_bridge || (config.attachments.len() > 0 && attachable_live)
+    if gate_expected {
+        let gate = container_network_gate(dir)
+        let _ = try {
+            std.sys.Fs.write(gate, [])?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = abort_start(stage2, container, hub_conn)
+                fail runtime.Invalid { why: "cannot release container network gate: $path: $kind" }
+            },
+        };
+    }
+    let prev = read_state(dir) ?? ContainerState {}
+    save_state(dir, ContainerState { status: "running", pid: container_pid, exit_code: 0, error: "", restart_count: prev.restart_count, pid_start: container.start, pid_boot: container.boot.clone() })?
+    emit_event(home, Event { kind: "container", action: "start", id: config.name.clone(), attributes: container_attrs(config.name, config.image), labels: config.labels.clone() })
+    // Publish the running state before waiting for the rootfs-ready marker so
+    // fast TTY clients can deliver their initial resize request during setup.
+    let ready_path = container_ready_file(dir)
+    let became_ready = true
+    if has_ready_file {
+        became_ready = false
+        let waited: u64 = 0
+        while true {
+            if std.sys.Fs.exists(ready_path) ?? false {
+                became_ready = true
+                break
+            }
+            if !runtime.process_alive_id(container) { break }
+            if waited >= 10_000_000 {
+                let _ = runtime.signal_process_id(container, 9)
+                break
+            }
+            let _ = std.sys.SleepSys.usleep(200)
+            waited += 200
+        }
+    }
+    if became_ready { spawn_health_monitor(home, dir, config, container) }
+    let code = if rootless_shared {
+        runtime.hub_wait(hub_conn)
+    } else {
+        runtime.wait_process(stage2)?
+    }
+    remove_file_warn(pidfile)
+    code
+}
+
+fn supervise_once(home: str, dir: str, config: ContainerConfig) -> (i32, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let error_text = ""
+    let final_code = try { supervise_inner(home, dir, config)? } catch {
+        runtime.Invalid { why } => {
+            error_text = why.clone()
+            126i32
+        },
+        std.os.Errno { code } => {
+            error_text = "system call failed: errno $code"
+            126i32
+        },
+        std.sys.IoError { kind, path } => {
+            error_text = "$path: $kind"
+            126i32
+        },
+    }
+    let code = if final_code < 0 { 126 } else if final_code > 255 { 126 } else { final_code }
+    (code, error_text)
+}
+
+fn should_restart(dir: str, config: ContainerConfig, code: i32, restarts: u64) -> bool
+    needs { std.sys.Fs }
+{
+    if std.sys.Fs.exists(container_stopped_file(dir)) ?? false { return false }
+    if config.restart_policy == "always" || config.restart_policy == "unless-stopped" { return true }
+    if config.restart_policy == "on-failure" {
+        if code == 0 { return false }
+        if config.restart_max == 0 { return true }
+        return restarts < config.restart_max
+    }
+    false
+}
+
+fn restart_delay(attempt: u64) -> u64 {
+    let delay: u64 = 100_000
+    let n: u64 = 1
+    while n < attempt && delay < 5_000_000 {
+        delay *= 2
+        n += 1
+    }
+    if delay > 5_000_000 { 5_000_000 } else { delay }
+}
+
+fn wait_restart_delay(dir: str, delay_us: u64) needs { std.sys.Fs, std.sys.SleepSys } {
+    let waited: u64 = 0
+    while waited < delay_us {
+        if std.sys.Fs.exists(container_stopped_file(dir)) ?? false { return }
+        let step = if delay_us - waited > 20_000 { 20_000 } else { delay_us - waited }
+        let _ = std.sys.SleepSys.usleep(step.to_i32())
+        waited += step
+    }
+}
+
+/// Runs in the forked supervisor child. Records state/events and honors the
+/// container restart policy until a final exit.
+pub fn supervise_container(home: str, dir: str, config: ContainerConfig) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let restarts: u64 = 0
+    loop {
+        let (code, error_text) = supervise_once(home, dir, config)
+        let attrs = container_attrs(config.name, config.image)
+        attrs.push(("exitCode", "$code"))
+        emit_event(home, Event { kind: "container", action: "die", id: config.name.clone(), attributes: attrs, labels: config.labels.clone() })
+        if should_restart(dir, config, code, restarts) {
+            restarts += 1
+            let state = ContainerState {
+                status: "restarting",
+                pid: 0,
+                exit_code: code.to_i64(),
+                error: error_text.clone(),
+                restart_count: restarts.to_i64(),
+            }
+            let _ = try { save_state(dir, state)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            runtime.remove_process_files(container_pidfile(dir))
+            wait_restart_delay(dir, restart_delay(restarts))
+            if std.sys.Fs.exists(container_stopped_file(dir)) ?? false {
+                record_exit(dir, code, error_text)
+                runtime.remove_process_files(container_supervisor_file(dir))
+                return code
+            }
+            continue
+        }
+        record_exit(dir, code, error_text)
+        runtime.remove_process_files(container_supervisor_file(dir))
+        return code
+    }
+}
+
+fn reconcile_orphan(home: str, dir: str, state: ContainerState) -> ContainerState
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    if state.status != "starting" && state.status != "running" && state.status != "restarting" { return state.clone() }
+    let marker = container_supervisor_file(dir)
+    if !(std.sys.Fs.exists(marker) ?? false) { return state.clone() }
+    let supervisor = runtime.read_process_file(marker)
+    if supervisor is .Some(id) && runtime.process_alive_id(id) { return state.clone() }
+    // The supervisor can exit normally right after recording an exit; re-read
+    // before treating the active state as an orphan.
+    let latest = read_state(dir) ?? state.clone()
+    if latest.status != "starting" && latest.status != "running" && latest.status != "restarting" { return latest }
+    let config = read_config(dir) ?? ContainerConfig {}
+    let target = state_process(latest)
+    if runtime.process_alive_id(target) {
+        let _ = runtime.signal_process_id(target, 9)
+        let waited: u64 = 0
+        while waited < 2_000_000 && runtime.process_alive_id(target) {
+            let _ = std.sys.SleepSys.usleep(200)
+            waited += 200
+        }
+    }
+    if config.network == "bridge" { network_cleanup(dir, config.clone()) }
+    runtime.remove_process_files(container_pidfile(dir))
+    runtime.remove_process_files(container_network_pidfile(dir))
+    remove_file_warn(container_network_gate(dir))
+    remove_file_warn(container_network_socket(dir))
+    remove_file_warn(container_network_log(dir))
+    remove_file_warn(container_ready_file(dir))
+    let recovered = ContainerState {
+        status: "exited",
+        pid: 0,
+        exit_code: 255,
+        error: "container supervisor ended unexpectedly",
+        restart_count: latest.restart_count,
+    }
+    let _ = try { save_state(dir, recovered)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    runtime.remove_process_files(marker)
+    let attrs = container_attrs(config.name, config.image)
+    attrs.push(("exitCode", "255"))
+    emit_event(home, Event { kind: "container", action: "die", id: config.name.clone(), attributes: attrs, labels: config.labels.clone() })
+    recovered
+}
+
+pub fn reconcile_container(home: str, dir: str) -> ContainerState
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let state = read_state(dir) ?? return ContainerState {}
+    reconcile_orphan(home, dir, state)
+}
+
+pub fn read_live_state(home: str, dir: str) -> Option<ContainerState>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let state = read_state(dir) ?? return .None
+    .Some(reconcile_orphan(home, dir, state))
+}
+
+fn auto_remove_container(home: str, dir: str) needs { std.sys.Fs, std.sys.SleepSys, std.os.Libc } {
+    let config = read_config(dir) ?? ContainerConfig {}
+    let waited: u64 = 0
+    loop {
+        if !(std.sys.Fs.exists(dir) ?? false) { return }
+        if !has_hold_prefix(dir, "hold.") { break }
+        if waited >= 5_000_000 { break }
+        let _ = std.sys.SleepSys.usleep(5000)
+        waited += 5000
+    }
+    if remove_tree_quiet(dir) { sync_member_hosts(home, config) }
+    for m in config.mounts {
+        if m.anonymous && m.name != "" {
+            let vpath = volume_path(home, m.name)
+            if std.sys.Fs.exists(vpath) ?? false { let _ = remove_tree_quiet(vpath) }
+        }
+    }
+}
+
+pub fn start_container(home: str, name: str, detach: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    validate_container_name(name)?
+    let dir = container_path(home, name)
+    let container_guard = container_lock(home, name)?
+    defer std.os.close_quiet(move container_guard)
+    let config = read_config(dir)?
+    sync_member_hosts(home, config)
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    if container_active(state) {
+        fail runtime.Invalid { why: "container is already running: $name" }
+    }
+    let log = container_log(dir)
+    if state.status != "created" || !(std.sys.Fs.exists(log) ?? false) {
+        std.sys.Fs.write(log, [])?
+    }
+    let pidfile = container_pidfile(dir)
+    remove_file_warn(pidfile)
+    runtime.remove_process_files(container_network_pidfile(dir))
+    remove_file_warn(container_network_gate(dir))
+    remove_file_warn(container_network_socket(dir))
+    remove_file_warn(container_network_log(dir))
+    remove_file_warn(container_stopped_file(dir))
+    remove_file_warn(container_ready_file(dir))
+    runtime.remove_process_files(container_supervisor_file(dir))
+    let native_tty = !detach && config.tty
+    let console_file = container_console_file(dir)
+    let console_slave = ""
+    if config.tty && (std.sys.Fs.exists(console_file) ?? false) {
+        let saved = (std.sys.Fs.read_text(console_file) ?? "").trim()
+        if saved != "" && (std.sys.Fs.exists(saved) ?? false) { console_slave = saved.clone() }
+    }
+    if console_slave == "" { remove_file_warn(console_file) }
+    let allocated_tty = config.tty && (native_tty || (detach && console_slave == ""))
+    let master: i32 = -1
+    let slave: i32 = -1
+    if allocated_tty {
+        let (m, s, path) = runtime.open_pty()?
+        master = m
+        slave = s
+        if !native_tty {
+            std.sys.Fs.write(console_file, path.into_bytes().into_vec())?
+        }
+    }
+    let gate = std.sys.PipePair { read: -1, write: -1 }
+    let _ = runtime.Linux.pair(1, 0x80001, 0, mut gate) ?? fail runtime.Invalid { why: "cannot create start gate" }
+    let pid = try { runtime.fork_process()? } catch {
+        std.os.Errno { code } => {
+            let _ = runtime.Linux.close(gate.read)
+            let _ = runtime.Linux.close(gate.write)
+            fail std.os.Errno { code }
+        },
+    }
+    if pid == 0 {
+        let _ = runtime.Linux.close(gate.write)
+        let ready: [u8; 1] = [0; 1]
+        let n = runtime.Linux.read(gate.read, mut ready) ?? -1
+        let _ = runtime.Linux.close(gate.read)
+        if n != 1 { runtime.exit_process(126) }
+        if config.tty {
+            if native_tty || console_slave == "" {
+                if master >= 0 { let _ = runtime.Linux.close(master) }
+                let _ = runtime.adopt_tty(slave)
+            } else {
+                let f = std.os.open(console_slave, 0x100002, 0)?
+                let fd = std.os.into_raw(move f)
+                let _ = runtime.adopt_tty(fd)
+            }
+        } else if detach {
+            let detached = if config.log_driver == "none" {
+                try { runtime.detach_io("/dev/null")?; true } catch { std.os.Errno { .. } => false }
+            } else {
+                try { runtime.detach_io_rotate_files(log, config.log_max_bytes, config.log_max_files)?; true } catch {
+                    std.os.Errno { .. } => false,
+                }
+            }
+            if !detached {
+                record_exit(dir, 126, "cannot detach container stdio")
+                runtime.exit_process(126)
+                return 126u8
+            }
+            if config.stdin_open {
+                let fifo = container_stdin_fifo(dir)
+                if std.sys.Fs.exists(fifo) ?? false {
+                    let input = try { let f = std.os.open(fifo, 0x0, 0)?; std.os.into_raw(move f) } catch {
+                        std.os.Errno { .. } => -1,
+                    }
+                    if input >= 0 {
+                        let _ = runtime.Linux.dup2(input, 0) ?? 0
+                        let _ = runtime.Linux.close(input)
+                    }
+                }
+            }
+        }
+        runtime.close_inherited_fds()
+        let code = supervise_container(home, dir, config)
+        if config.auto_remove { auto_remove_container(home, dir) }
+        runtime.exit_process(code)
+        return u8_status(code)
+    }
+    let _ = runtime.Linux.close(gate.read)
+    let recorded = try {
+        save_state(dir, ContainerState { status: "starting", pid: 0, exit_code: 0, error: "", restart_count: 0 })?
+        runtime.write_process_file(container_supervisor_file(dir), pid)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !recorded {
+        let _ = runtime.Linux.close(gate.write)
+        let _ = runtime.wait_process(pid) ?? 0
+        let _ = try { save_state(dir, state)?; true } catch { std.sys.IoError { .. } => false }
+        fail runtime.Invalid { why: "cannot record container start state: $name" }
+    }
+    let old_pipe = runtime.Linux.signal(13, 1)
+    let _ = runtime.Linux.write(gate.write, b"x") ?? 0
+    let _ = runtime.Linux.signal(13, old_pipe)
+    let _ = runtime.Linux.close(gate.write)
+    if config.tty {
+        if slave >= 0 { let _ = runtime.Linux.close(slave) }
+        if native_tty {
+            let raw = runtime.enter_raw(0)
+            let code = runtime.proxy_tty(master, 0, 1, pid, log, true)
+            runtime.restore_raw(0, raw)
+            return u8_status(code)
+        }
+        if master >= 0 {
+            // Detached tty container with no pre-start attach: relay the pty to logs.
+            let relay = runtime.fork_process()?
+            if relay == 0 {
+                runtime.close_inherited_except(master)
+                let _ = runtime.proxy_tty(master, -1, -1, -1, log, false)
+                runtime.exit_process(0)
+                return 0u8
+            }
+            let _ = runtime.Linux.close(master)
+        }
+    }
+    if !detach {
+        let code = runtime.wait_process(pid)?
+        if std.sys.Fs.exists("$dir/state.json") ?? false {
+            let st = read_state(dir) ?? ContainerState {}
+            if st.status != "exited" && st.status != "failed" {
+                record_exit(dir, code, "container supervisor exited without recording status")
+            }
+        }
+        return u8_status(code)
+    }
+    let waited: u64 = 0
+    loop {
+        let st = read_live_state(home, dir) ?? ContainerState { status: "exited" }
+        if st.status == "running" || st.status == "restarting" || st.status == "exited" || st.status == "failed" {
+            if st.status == "running" || st.status == "restarting" { return 0u8 }
+            return u8_status(st.exit_code.to_i32())
+        }
+        if runtime.try_wait_process(pid) is .Some(code) {
+            record_exit(dir, code, "container supervisor exited during start")
+            return u8_status(code)
+        }
+        if waited >= 10_000_000 {
+            let _ = runtime.signal_process(pid, 9)
+            let _ = runtime.try_wait_process(pid)
+            fail runtime.Invalid { why: "timed out starting container: $name" }
+        }
+        let _ = std.sys.SleepSys.usleep(200)
+        waited += 200
+    }
+}
+
+fn wait_exited(home: str, dir: str, timeout_us: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    let waited: u64 = 0
+    loop {
+        let st = read_live_state(home, dir) ?? ContainerState { status: "exited" }
+        if st.status == "exited" || st.status == "failed" { return true }
+        if waited >= timeout_us { return false }
+        let _ = std.sys.SleepSys.usleep(200)
+        waited += 200
+    }
+}
+
+fn wait_ready_for_signal(dir: str, target: runtime.ProcessId)
+    needs { std.sys.Fs, std.sys.SleepSys, runtime.Linux }
+{
+    if std.sys.Fs.exists(container_ready_file(dir)) ?? false { return }
+    if !(std.sys.Fs.exists(container_supervisor_file(dir)) ?? false) { return }
+    let waited: u64 = 0
+    while !(std.sys.Fs.exists(container_ready_file(dir)) ?? false) {
+        if !runtime.process_alive_id(target) { return }
+        if waited >= 2_000_000 { return }
+        let _ = std.sys.SleepSys.usleep(200)
+        waited += 200
+    }
+}
+
+fn stop_container(home: str, name: str, timeout_s: u64)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    validate_container_name(name)?
+    let dir = container_path(home, name)
+    let container_guard = container_lock(home, name)?
+    defer std.os.close_quiet(move container_guard)
+    let config = read_config(dir)?
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    std.sys.Fs.write(container_stopped_file(dir), [])?
+    let mut_state = state
+    if mut_state.status == "starting" || mut_state.status == "restarting" {
+        let waited: u64 = 0
+        while waited < timeout_s * 1_000_000 + 5_000_000 {
+            let st = read_live_state(home, dir) ?? ContainerState { status: "exited" }
+            if st.status == "exited" || st.status == "failed" { return }
+            if st.status == "running" { mut_state = st; break }
+            let _ = std.sys.SleepSys.usleep(200)
+            waited += 200
+        }
+        if mut_state.status != "running" {
+            fail runtime.Invalid { why: "container did not stop: $name" }
+        }
+    }
+    if mut_state.status != "running" {
+        clear_alias_paths(home, config.rename_aliases)
+        return
+    }
+    let target = state_process(mut_state)
+    // The running state is published before rootfs/init setup finishes so
+    // fast TTY clients can deliver their first resize request. Wait for the
+    // ready marker before signalling: a default-action signal to a PID 1 that
+    // has not armed signal handling yet is ignored by the kernel.
+    wait_ready_for_signal(dir, target)
+    if mut_state.paused {
+        signal_container_pids(target.pid, 18)
+        let _ = try { save_state(dir, state_paused(mut_state, false))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if runtime.process_alive_id(target) {
+        let sig = signal_number(config.stop_signal, 15)
+        if runtime.signal_process_id(target, sig) {
+            if !wait_exited(home, dir, timeout_s * 1_000_000) {
+                let _ = runtime.signal_process_id(target, 9)
+                if !wait_exited(home, dir, 2_000_000) {
+                    fail runtime.Invalid { why: "container did not stop: $name" }
+                }
+            }
+        } else {
+            let _ = wait_exited(home, dir, timeout_s * 1_000_000)
+        }
+    } else {
+        // The supervisor may not have updated state yet; give it a moment.
+        let _ = wait_exited(home, dir, timeout_s * 1_000_000)
+    }
+    clear_alias_paths(home, config.rename_aliases)
+    sync_member_hosts(home, config)
+    emit_event(home, Event { kind: "container", action: "stop", id: name.clone(), attributes: container_attrs(name, config.image), labels: config.labels.clone() })
+}
+
+fn kill_container(home: str, name: str, sig: i32)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    validate_container_name(name)?
+    let dir = container_path(home, name)
+    let container_guard = container_lock(home, name)?
+    defer std.os.close_quiet(move container_guard)
+    let config = read_config(dir)?
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    let target = running_process(state, name)?
+    wait_ready_for_signal(dir, target)
+    if state.paused && sig != 9 { signal_container_pids(target.pid, 18) }
+    std.sys.Fs.write(container_stopped_file(dir), [])?
+    let _ = runtime.signal_process_id(target, sig)
+    let attrs = container_attrs(name, config.image)
+    attrs.push(("signal", "$sig"))
+    emit_event(home, Event { kind: "container", action: "kill", id: name.clone(), attributes: attrs, labels: config.labels.clone() })
+}
+
+fn remove_container(home: str, name: str, force: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    validate_container_name(name)?
+    let dir = container_path(home, name)
+    let container_guard = container_lock(home, name)?
+    defer std.os.close_quiet(move container_guard)
+    if !(std.sys.Fs.exists(dir) ?? false) { fail runtime.Invalid { why: "no such container: $name" } }
+    let removed_config = read_config(dir) ?? ContainerConfig {}
+    let image = removed_config.image.clone()
+    let removed_labels = removed_config.labels.clone()
+    let state = read_live_state(home, dir) ?? ContainerState {}
+    if container_active(state) {
+        if !force { fail runtime.Invalid { why: "container is running: $name (use rm -f to force)" } }
+        std.sys.Fs.write(container_stopped_file(dir), [])?
+        let target = state_process(state)
+        if target.pid > 0 { let _ = runtime.signal_process_id(target, 9) }
+        if !wait_exited(home, dir, 2_000_000) {
+            fail runtime.Invalid { why: "container did not stop: $name" }
+        }
+    }
+    clear_alias_paths(home, removed_config.rename_aliases.clone())
+    std.sys.Fs.remove_tree(dir)?
+    for m in removed_config.mounts {
+        if m.anonymous && m.name != "" {
+            let vpath = volume_path(home, m.name)
+            if std.sys.Fs.exists(vpath) ?? false {
+                let _ = try { std.sys.Fs.remove_tree(vpath)?; true } catch { std.sys.IoError { .. } => false }
+                emit_event(home, Event { kind: "volume", action: "destroy", id: m.name.clone(), attributes: volume_attrs(m.name) })
+            }
+        }
+    }
+    sync_member_hosts(home, removed_config)
+    emit_event(home, Event { kind: "container", action: "destroy", id: name.clone(), attributes: container_attrs(name, image), labels: removed_labels })
+}
+
+fn state_paused(state: ContainerState, paused: bool) -> ContainerState {
+    let out = state.clone()
+    out.paused = paused
+    out
+}
+
+pub fn pause_container(home: str, name: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    validate_container_name(name)?
+    let dir = container_path(home, name)
+    let container_guard = container_lock(home, name)?
+    defer std.os.close_quiet(move container_guard)
+    let config = read_config(dir)?
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    let target = running_process(state, name)?
+    if state.paused { return }
+    wait_ready_for_signal(dir, target)
+    signal_container_pids(target.pid, 19)
+    save_state(dir, state_paused(state, true))?
+    emit_event(home, Event { kind: "container", action: "pause", id: name.clone(), attributes: container_attrs(name, config.image), labels: config.labels.clone() })
+}
+
+pub fn unpause_container(home: str, name: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    validate_container_name(name)?
+    let dir = container_path(home, name)
+    let container_guard = container_lock(home, name)?
+    defer std.os.close_quiet(move container_guard)
+    let config = read_config(dir)?
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    let target = running_process(state, name)?
+    if !state.paused { return }
+    signal_container_pids(target.pid, 18)
+    save_state(dir, state_paused(state, false))?
+    emit_event(home, Event { kind: "container", action: "unpause", id: name.clone(), attributes: container_attrs(name, config.image), labels: config.labels.clone() })
+}
+
+fn path_present(path: str) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat(path) ?? return false
+    let _ = meta
+    true
+}
+
+fn clear_alias_paths(home: str, aliases: Vec<str>) needs { std.sys.Fs } {
+    for alias in aliases {
+        if !starts_with_short_name(alias) { continue }
+        let path = container_path(home, alias)
+        let meta = std.sys.Fs.lstat(path) ?? continue
+        if meta.kind is .Symlink { let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false } }
+    }
+}
+
+fn starts_with_short_name(name: str) -> bool {
+    if name == "" || name.len() > 64 { return false }
+    let c = name.byte(0)
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+fn cleanup_stale_aliases(home: str) needs { std.sys.Fs } {
+    let root = containers_root(home)
+    if !(std.sys.Fs.exists(root) ?? false) { return }
+    let entries = std.sys.Fs.list(root) ?? return
+    for entry in entries {
+        let path = "$root/${entry.name}"
+        let meta = std.sys.Fs.lstat(path) ?? continue
+        if !(meta.kind is .Symlink) { continue }
+        let state = read_state(path) ?? continue
+        if state.status == "exited" || state.status == "failed" {
+            let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+pub fn rename_container(home: str, old_name: str, new_name: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    validate_container_name(old_name)?
+    validate_container_name(new_name)?
+    if old_name == new_name { fail runtime.Invalid { why: "container name is unchanged: $old_name" } }
+    let create_guard = create_lock(home)?
+    defer std.os.close_quiet(move create_guard)
+    let old_dir = container_path(home, old_name)
+    if !(std.sys.Fs.exists("$old_dir/config.json") ?? false) { fail runtime.Invalid { why: "no such container: $old_name" } }
+    let old_meta = std.sys.Fs.lstat(old_dir) ?? fail runtime.Invalid { why: "no such container: $old_name" }
+    if !(old_meta.kind is .Dir) { fail runtime.Invalid { why: "no such container: $old_name" } }
+    let new_dir = container_path(home, new_name)
+    if path_present(new_dir) { fail runtime.Invalid { why: "container already exists: $new_name" } }
+    let container_guard = container_lock(home, old_name)?
+    defer std.os.close_quiet(move container_guard)
+    let config = read_config(old_dir)?
+    let state = read_live_state(home, old_dir) ?? read_state(old_dir)?
+    let active = container_active(state)
+    std.sys.Fs.rename(old_dir, new_dir)?
+    let aliases: Vec<str> = []
+    if active {
+        let existing_aliases = config.rename_aliases.clone()
+        for alias in move existing_aliases {
+            if alias != new_name && !aliases.contains(alias) { aliases.push(alias) }
+        }
+        if !aliases.contains(old_name) { aliases.push(old_name.clone()) }
+    }
+    // Retarget existing running aliases to the new real directory.
+    for alias in aliases {
+        let alias_dir = container_path(home, alias)
+        let meta = std.sys.Fs.lstat(alias_dir) ?? continue
+        if meta.kind is .Symlink { let _ = try { std.sys.Fs.remove(alias_dir)?; true } catch { std.sys.IoError { .. } => false } }
+        if !active { continue }
+        std.sys.Fs.symlink(new_dir, alias_dir)?
+    }
+    let updated = ContainerConfig {
+        name: new_name.clone(),
+        image: config.image.clone(),
+        argv: config.argv.clone(),
+        env: config.env.clone(),
+        cwd: config.cwd.clone(),
+        hostname: config.hostname.clone(),
+        uid: config.uid,
+        gid: config.gid,
+        layout: config.layout.clone(),
+        rootfs: config.rootfs.clone(),
+        lower: config.lower.clone(),
+        upper: config.upper.clone(),
+        work: config.work.clone(),
+        stop_signal: config.stop_signal.clone(),
+        network: config.network.clone(),
+        ip: config.ip.clone(),
+        ports: config.ports.clone(),
+        read_only: config.read_only,
+        auto_remove: config.auto_remove,
+        tty: config.tty,
+        stdin_open: config.stdin_open,
+        restart_policy: config.restart_policy.clone(),
+        restart_max: config.restart_max,
+        tmpfs: config.tmpfs.clone(),
+        mounts: config.mounts.clone(),
+        memory: config.memory.clone(),
+        cpus: config.cpus.clone(),
+        pids_limit: config.pids_limit.clone(),
+        memory_swap: config.memory_swap.clone(),
+        cpu_shares: config.cpu_shares.clone(),
+        cpuset_cpus: config.cpuset_cpus.clone(),
+        cpuset_mems: config.cpuset_mems.clone(),
+        blkio_weight: config.blkio_weight.clone(),
+        labels: config.labels.clone(),
+        health_cmd: config.health_cmd.clone(),
+        health_interval_ns: config.health_interval_ns,
+        health_timeout_ns: config.health_timeout_ns,
+        health_retries: config.health_retries,
+        health_start_ns: config.health_start_ns,
+        network_name: config.network_name.clone(),
+        networks: config.networks.clone(),
+        network_bridge: config.network_bridge.clone(),
+        network_gateway: config.network_gateway.clone(),
+        network_subnet: config.network_subnet.clone(),
+        network_prefix: config.network_prefix,
+        ip6: config.ip6.clone(),
+        network_ip6_subnet: config.network_ip6_subnet.clone(),
+        network_ip6_gateway: config.network_ip6_gateway.clone(),
+        attachments: config.attachments.clone(),
+        log_max_bytes: config.log_max_bytes,
+        log_driver: config.log_driver.clone(),
+        log_max_files: config.log_max_files,
+        log_options: config.log_options.clone(),
+        rename_aliases: aliases,
+        seccomp_profile: config.seccomp_profile.clone(),
+    }
+    save_config(new_dir, updated)?
+    sync_member_hosts(home, updated)
+    let attrs = container_attrs(new_name, config.image)
+    attrs.push(("oldName", old_name.clone()))
+    emit_event(home, Event { kind: "container", action: "rename", id: new_name.clone(), attributes: attrs, labels: config.labels.clone() })
+}
+
+pub fn resurrect_containers(home: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+{
+    for name in list_containers(home) ?? [] {
+        let dir = container_path(home, name)
+        let config = read_config(dir) ?? continue
+        let state = reconcile_container(home, dir)
+        if state.status == "created" || container_active(state) { continue }
+        let wanted = config.restart_policy == "always" ||
+            (config.restart_policy == "unless-stopped" &&
+                !(std.sys.Fs.exists(container_stopped_file(dir)) ?? false))
+        if wanted { let _ = start_container(home, name, true) ?? 0u8 }
+    }
+}
+
+pub fn print_ps(home: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    line("NAME\tSTATUS\tPID\tEXIT\tIMAGE")?
+    for name in list_containers(home)? {
+        let dir = container_path(home, name)
+        let config = read_config(dir) ?? continue
+        let state = read_live_state(home, dir) ?? continue
+        line("$name\t${state.status}\t${state.pid}\t${state.exit_code}\t${config.image}")?
+    }
+}
+
+pub fn print_logs(home: str, name: str, follow: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { std.sys.IoError, runtime.Invalid }
+{
+    let dir = existing_container_dir(home, name)?
+    let log = container_log(dir)
+    let cursor = TailCursor {}
+    loop {
+        let _ = drain_log(log, mut cursor, .Terminal)?
+        if !follow { break }
+        let st = read_live_state(home, dir) ?? ContainerState { status: "exited" }
+        if st.status == "exited" || st.status == "failed" {
+            let _ = drain_log(log, mut cursor, .Terminal)?
+            break
+        }
+        let _ = std.sys.SleepSys.usleep(50000)
+    }
+}
+
+pub fn print_inspect(home: str, name: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, runtime.Invalid }
+{
+    let dir = existing_container_dir(home, name)?
+    let config = read_config(dir)?
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    line("{\"config\":${std.json.encode(config)},\"state\":${std.json.encode(state)}}")?
+}
+
+pub fn attach_container(home: str, name: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, runtime.Invalid }
+{
+    let dir = existing_container_dir(home, name)?
+    let st = read_live_state(home, dir) ?? read_state(dir)?
+    if st.status == "created" { fail runtime.Invalid { why: "container has not been started: $name" } }
+    let follow = st.status == "running" || st.status == "starting" || st.status == "restarting"
+    print_logs(home, name, follow)?
+    let final = read_live_state(home, dir) ?? ContainerState { status: "exited", pid: 0, exit_code: 0, error: "" }
+    u8_status(final.exit_code.to_i32())
+}

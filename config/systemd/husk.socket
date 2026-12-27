@@ -1,0 +1,10 @@
+[Unit]
+Description=husk Docker Engine API socket
+
+[Socket]
+ListenStream=%t/husk.sock
+SocketMode=0660
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

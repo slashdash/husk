@@ -1,0 +1,155 @@
+namespace runtime
+
+/// Identity of a host process that survives PID recycling: the pid plus the
+/// process start time (and boot id when available). A zero start time is a
+/// legacy pidfile fallback that still checks /proc/<pid>/stat.
+pub struct ProcessId {
+    pub pid: i32 = 0
+    pub start: u64 = 0
+    pub boot: str = ""
+}
+
+@derive(Copy)
+struct ProcStat {
+    start: u64 = 0
+    zombie: bool = false
+}
+
+fn proc_stat(pid: i32) -> Option<ProcStat> needs { std.sys.Fs } {
+    if pid <= 0 { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/proc/$pid/stat", 4096) ?? return .None
+    let text = bytes.into_str() ?? return .None
+    let close: i64 = -1
+    for i in 0..text.len() {
+        if text.byte(i) == ')' { close = i.to_i64() }
+    }
+    if close < 0 { return .None }
+    let start = close.to_u64() + 1
+    if start >= text.len() { return .None }
+    let fields = text[start..text.len()].trim().split_whitespace()
+    if fields.len() <= 19 { return .None }
+    let state = fields[0]
+    let zombie = state == "Z" || state == "X" || state == "x"
+    let start_ticks = std.text.parse_u64(fields[19]) ?? return .None
+    .Some(ProcStat { start: start_ticks, zombie })
+}
+
+pub fn proc_boot_id() -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/proc/sys/kernel/random/boot_id", 128) ?? return ""
+    let text = bytes.into_str() ?? return ""
+    text.trim().clone()
+}
+
+pub fn capture_process(pid: i32) -> ProcessId needs { std.sys.Fs } {
+    if pid <= 0 { return ProcessId {} }
+    let start = if proc_stat(pid) is .Some(info) { info.start } else { 0 }
+    ProcessId { pid, start, boot: proc_boot_id() }
+}
+
+pub fn encode_process(id: ProcessId) -> str {
+    let out = "${id.pid} ${id.start}"
+    if id.boot != "" { out.push(" ${id.boot}") }
+    out.push("\n")
+    out
+}
+
+fn parse_process(text: str) -> Option<ProcessId> {
+    let fields = text.trim().split_whitespace()
+    if fields.len() == 0 { return .None }
+    let pid = std.text.parse_u64(fields[0]) ?? return .None
+    if pid == 0 || pid > 2147483647 { return .None }
+    let start = if fields.len() > 1 { std.text.parse_u64(fields[1]) ?? 0 } else { 0 }
+    let boot = if fields.len() > 2 { fields[2].clone() } else { "" }
+    .Some(ProcessId { pid: pid.to_i32(), start, boot })
+}
+
+pub fn read_process_file(path: str) -> Option<ProcessId> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 512) ?? return .None
+    let text = bytes.into_str() ?? return .None
+    let base = parse_process(text) ?? return .None
+    if base.start != 0 || base.boot != "" { return .Some(base) }
+    // The public pidfile stays a plain PID for scripts and helpers such as
+    // pasta -P; the sidecar carries the pinned start time and boot id.
+    let side = std.sys.Fs.read_regular_bounded_nofollow("$path.proc", 512) ?? return .Some(base)
+    let side_text = side.into_str() ?? return .Some(base)
+    let id = parse_process(side_text) ?? return .Some(base)
+    if id.pid != base.pid { return .Some(base) }
+    .Some(id)
+}
+
+fn write_direct(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+    let fd = try {
+        std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC | std.os.o_nofollow(), 384)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    defer std.os.close_quiet(move fd)
+    try {
+        std.os.write_all(fd, bytes)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+}
+
+pub fn write_process_id_file(path: str, id: ProcessId)
+    needs { std.os.Libc } fails { std.sys.IoError }
+{
+    write_direct("$path.proc", encode_process(id).into_bytes())?
+    write_direct(path, "${id.pid}\n".into_bytes())?
+}
+
+pub fn remove_process_files(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove("$path.proc")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn write_process_file(path: str, pid: i32)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError }
+{
+    let id = capture_process(pid)
+    write_process_id_file(path, id)?
+}
+
+pub fn process_alive_id(id: ProcessId) -> bool needs { std.sys.Fs } {
+    if id.pid <= 0 { return false }
+    if proc_stat(id.pid) is .Some(info) {
+        if info.zombie { return false }
+        if id.start != 0 && info.start != id.start { return false }
+    } else {
+        return false
+    }
+    if id.boot != "" {
+        let boot = proc_boot_id()
+        if boot != "" && boot != id.boot { return false }
+    }
+    true
+}
+
+fn pidfd_open(pid: i32) -> i32 needs { Linux } {
+    if pid <= 0 { return -1 }
+    let raw = Linux.syscall2(434, pid.to_u64(), 0) ?? -1
+    if raw < 0 || raw > 2147483647 { return -1 }
+    raw.to_i32()
+}
+
+/// Signal a process only while its captured identity still matches. A pidfd
+/// pins the process across the signal, so an exited container can never make
+/// us signal an unrelated process that reused its PID. Kernels without pidfd
+/// fall back to a verify-then-kill check.
+pub fn signal_process_id(id: ProcessId, sig: i32) -> bool needs { std.sys.Fs, Linux } {
+    if id.pid <= 0 { return false }
+    let fd = pidfd_open(id.pid)
+    if fd >= 0 {
+        defer { let _ = Linux.close(fd) }
+        if !process_alive_id(id) { return false }
+        let ok = try {
+            let _ = Linux.syscall4(424, fd.to_u64(), sig.to_u64(), 0, 0)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        return ok
+    }
+    if !process_alive_id(id) { return false }
+    signal_process(id.pid, sig)
+}

@@ -1,0 +1,153 @@
+namespace husk
+
+/// Return the secondary-network attachment for a named network, if present.
+pub fn attachment_for_network(config: ContainerConfig, network: str) -> Option<NetworkAttachment> {
+    for att in config.attachments {
+        if att.network == network { return .Some(att.clone()) }
+    }
+    .None
+}
+
+fn next_attachment_slot(config: ContainerConfig) -> u64 {
+    let n = 2u64
+    while n < 100 {
+        let iface = "eth$n"
+        let used = false
+        for att in config.attachments {
+            if att.iface == iface { used = true }
+        }
+        if !used { return n }
+        n += 1
+    }
+    99u64
+}
+
+/// Build per-network endpoint metadata for a secondary attachment.
+pub fn build_attachment(config: ContainerConfig, net: NetworkConfig, ip: str, rootless: bool) -> NetworkAttachment needs { std.sys.Fs } fails { runtime.Invalid } {
+    let (_a, _b, _c, _d, prefix) = parse_cidr(net.subnet) ?? fail runtime.Invalid { why: "invalid network subnet: ${net.subnet}" }
+    let slot = next_attachment_slot(config)
+    let iface = "eth$slot"
+    let veth_host = "ba${link_id(config.name)}$slot"
+    let ip6 = if ipv6_available() && ip != "" { ipv6_for_ipv4(net.subnet, ip) } else { "" }
+    let gateway6 = if net.ip6_gateway != "" { net.ip6_gateway.clone() } else if ip6 != "" { ipv6_gateway_for_v4(net.subnet) } else { "" }
+    let bridge = if net.name == "bridge" && !rootless { "husk0" } else { network_bridge_name(net.id) }
+    NetworkAttachment {
+        network: net.name.clone(),
+        ip: ip.clone(),
+        ip6,
+        prefix,
+        subnet: net.subnet.clone(),
+        gateway: net.gateway.clone(),
+        gateway6,
+        bridge,
+        iface,
+        veth_host,
+    }
+}
+
+fn attach_live_rootful(home: str, pid: i32, att: NetworkAttachment)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid }
+{
+    let temp = ContainerConfig {
+        name: att.network.clone(),
+        image: "",
+        network: "bridge",
+        ip: att.ip.clone(),
+        ip6: att.ip6.clone(),
+        network_bridge: att.bridge.clone(),
+        network_gateway: att.gateway.clone(),
+        network_subnet: att.subnet.clone(),
+        network_prefix: att.prefix,
+        network_ip6_gateway: att.gateway6.clone(),
+        ports: [],
+    }
+    network_setup(home, temp)?
+    let netns_fd = runtime.open_netns_pid(pid)
+    if netns_fd < 0 { fail runtime.Invalid { why: "cannot open container network namespace" } }
+    let err = ""
+    let ok = try {
+        runtime.attach_netns_link(att.veth_host, att.iface, att.bridge, netns_fd, att.ip, att.prefix, att.ip6, 64)?
+        true
+    } catch { runtime.Invalid { why } => { err = why.clone(); false } }
+    let _ = runtime.Linux.close(netns_fd)
+    if !ok { fail runtime.Invalid { why: err } }
+}
+
+/// Attach a secondary network interface to a live container. Rootless
+/// attachments go through the persistent hub; rootful setup runs in-process.
+pub fn live_attach_attachment(home: str, pid: i32, att: NetworkAttachment, rootless: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid }
+{
+    if att.iface == "" || att.veth_host == "" || att.bridge == "" || att.ip == "" {
+        fail runtime.Invalid { why: "incomplete attachment metadata for network ${att.network}" }
+    }
+    if rootless {
+        let netns_fd = runtime.open_netns_pid(pid)
+        if netns_fd < 0 { fail runtime.Invalid { why: "cannot open container network namespace" } }
+        let op = runtime.HubNetOp {
+            op: "attach",
+            iface: att.iface.clone(),
+            veth_host: att.veth_host.clone(),
+            bridge: att.bridge.clone(),
+            gateway6: att.gateway6.clone(),
+            ip: att.ip.clone(),
+            prefix: att.prefix,
+            ip6: att.ip6.clone(),
+            ip6_prefix: 64,
+        }
+        let err = ""
+        let ok = try {
+            runtime.hub_net_attach(home, netns_fd, op)?
+            true
+        } catch { runtime.Invalid { why } => { err = why.clone(); false } }
+        let _ = runtime.Linux.close(netns_fd)
+        if !ok { fail runtime.Invalid { why: err } }
+        return
+    }
+    attach_live_rootful(home, pid, att)?
+}
+
+pub fn detach_attachment_live(home: str, att: NetworkAttachment, rootless: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    if rootless {
+        return try {
+            runtime.hub_net_detach(home, att.veth_host)?
+            true
+        } catch { runtime.Invalid { .. } => false }
+    }
+    runtime.detach_netns_link(att.veth_host)
+}
+
+/// Recreate all secondary attachments for a container that is starting.
+pub fn attach_config_attachments(home: str, pid: i32, config: ContainerConfig, rootless: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid }
+{
+    let index = 0u64
+    while index < config.attachments.len() {
+        let att = config.attachments[index]
+        let err = ""
+        let ok = try {
+            live_attach_attachment(home, pid, att, rootless)?
+            true
+        } catch { runtime.Invalid { why } => { err = why.clone(); false } }
+        if !ok {
+            for j in 0..index {
+                let _ = detach_attachment_live(home, config.attachments[j], rootless)
+            }
+            fail runtime.Invalid { why: "cannot attach network ${att.network}: $err" }
+        }
+        index += 1
+    }
+}
+
+pub fn detach_config_attachments(home: str, config: ContainerConfig, rootless: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+{
+    for att in config.attachments {
+        let _ = detach_attachment_live(home, att, rootless)
+    }
+}

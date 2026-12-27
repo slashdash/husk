@@ -1,0 +1,488 @@
+namespace runtime
+
+// Minimal rtnetlink client for link/bridge/veth/address/route setup.
+
+@derive(Copy)
+struct IfInfo {
+    family: u8 = 0
+    pad: u8 = 0
+    kind: u16 = 0
+    index: i32 = 0
+    flags: u32 = 0
+    change: u32 = 0
+}
+
+const RTM_NEWLINK: u16 = 16
+const RTM_DELLINK: u16 = 17
+const RTM_NEWADDR: u16 = 20
+const RTM_NEWROUTE: u16 = 24
+const NLMSG_ERROR: u16 = 2
+const NLM_F_REQUEST: u16 = 1
+const NLM_F_ACK: u16 = 4
+const NLM_F_REPLACE: u16 = 0x100
+const NLM_F_EXCL: u16 = 0x200
+const NLM_F_CREATE: u16 = 0x400
+const IFLA_IFNAME: u16 = 3
+const IFLA_MASTER: u16 = 10
+const IFLA_LINKINFO: u16 = 18
+const IFLA_NET_NS_FD: u16 = 28
+const IFLA_INFO_KIND: u16 = 1
+const IFLA_INFO_DATA: u16 = 2
+const VETH_INFO_PEER: u16 = 1
+const IFA_LOCAL: u16 = 2
+const IFA_ADDRESS: u16 = 1
+const RTA_OIF: u16 = 4
+const RTA_GATEWAY: u16 = 5
+
+fn push_u16(mut buf: Vec<u8>, value: u16) {
+    buf.push((value & 255).to_u8())
+    buf.push(((value >> 8) & 255).to_u8())
+}
+
+fn push_u32(mut buf: Vec<u8>, value: u32) {
+    buf.push((value & 255).to_u8())
+    buf.push(((value >> 8) & 255).to_u8())
+    buf.push(((value >> 16) & 255).to_u8())
+    buf.push(((value >> 24) & 255).to_u8())
+}
+
+fn nl_message(kind: u16, flags: u16, payload: [u8], attrs: [u8]) -> Vec<u8> {
+    let total = 16 + payload.len() + attrs.len()
+    let msg: Vec<u8> = []
+    push_u32(mut msg, total.to_u32())
+    push_u16(mut msg, kind)
+    push_u16(mut msg, flags)
+    push_u32(mut msg, 1)
+    push_u32(mut msg, 0)
+    msg.push_bytes(payload)
+    msg.push_bytes(attrs)
+    msg
+}
+
+fn read_u32(buf: [u8], offset: u64) -> u32 {
+    buf[offset].to_u32() | (buf[offset + 1].to_u32() << 8) |
+        (buf[offset + 2].to_u32() << 16) | (buf[offset + 3].to_u32() << 24)
+}
+
+fn read_u16(buf: [u8], offset: u64) -> u16 {
+    (buf[offset].to_u32() | (buf[offset + 1].to_u32() << 8)).to_u16()
+}
+
+fn attr(kind: u16, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, (4 + payload.len()).to_u16())
+    push_u16(mut out, kind)
+    out.push_bytes(payload)
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+fn attr_u32(kind: u16, value: u32) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_u32(mut payload, value)
+    attr(kind, payload.view_of())
+}
+
+fn attr_str(kind: u16, value: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_str(value)
+    payload.push_byte(0)
+    attr(kind, payload.view_of())
+}
+
+fn ifinfo(index: i32, flags: u32, change: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0)
+    out.push(0)
+    push_u16(mut out, 0)
+    push_u32(mut out, index.to_u32())
+    push_u32(mut out, flags)
+    push_u32(mut out, change)
+    out
+}
+
+fn ipv4_bytes(text: str) -> [u8; 4] fails { Invalid } {
+    let parts = text.split(".")
+    if parts.len() != 4 { fail Invalid { why: "invalid IPv4 address: $text" } }
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 {
+        let n = std.text.parse_u64(parts[i]) ?? fail Invalid { why: "invalid IPv4 address: $text" }
+        if n > 255 { fail Invalid { why: "invalid IPv4 address: $text" } }
+        out[i] = n.to_u8()
+    }
+    out
+}
+
+fn if_index(name: str) -> u32 needs { Linux } fails { Invalid } {
+    let index = provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? fail Invalid { why: "invalid interface name: $name" }
+        Linux.if_nametoindex(cname)
+    }
+    if index == 0 { fail Invalid { why: "no such network interface: $name" } }
+    index
+}
+
+pub fn link_exists(name: str) -> bool needs { Linux } {
+    let index = provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? return false
+        Linux.if_nametoindex(cname)
+    }
+    index != 0
+}
+
+fn nl_call(kind: u16, flags: u16, payload: [u8], attrs: [u8]) -> u32 needs { Linux } fails { Invalid } {
+    let fd = try { Linux.socket(16, 3 | SOCK_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => fail Invalid { why: "netlink socket failed: errno $code" },
+    }
+    defer { let _ = Linux.close(fd) }
+    let local = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let _ = try { Linux.bind(fd, local, 12)? } catch {
+        std.os.Errno { code } => fail Invalid { why: "netlink bind failed: errno $code" },
+    }
+    let msg = nl_message(kind, flags, payload, attrs)
+    let kernel = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let sent = try { Linux.sendto(fd, msg.view_of(), 0, kernel, 12)? } catch {
+        std.os.Errno { code } => fail Invalid { why: "netlink send failed: errno $code" },
+    }
+    if sent != msg.len().to_i64() { fail Invalid { why: "netlink send truncated" } }
+    let buf: [u8; 8192] = [0; 8192]
+    loop {
+        let from = NlAddr { family: 0, pad: 0, pid: 0, groups: 0 }
+        let flen: u32 = 12
+        let n = try { Linux.recvfrom(fd, mut buf, 0, mut from, mut flen)? } catch {
+            std.os.Errno { code } => fail Invalid { why: "netlink recv failed: errno $code" },
+        }
+        if n < 16 { continue }
+        let len = n.to_u64()
+        let off: u64 = 0
+        while off + 16 <= len {
+            let mlen = read_u32(buf, off).to_u64()
+            if mlen < 16 || off + mlen > len { break }
+            let mtype = read_u16(buf, off + 4)
+            if mtype == NLMSG_ERROR {
+                if mlen >= 20 { return read_u32(buf, off + 16) }
+                return 0
+            }
+            off += (mlen + 3) & ~3
+        }
+    }
+}
+
+fn check(code: u32, what: str) fails { Invalid } {
+    if code != 0 { fail Invalid { why: "netlink $what failed" } }
+}
+
+pub fn create_bridge(name: str) needs { Linux } fails { Invalid } {
+    let nested = attr_str(IFLA_INFO_KIND, "bridge")
+    let linkinfo = attr(IFLA_LINKINFO, nested.view_of())
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(attr_str(IFLA_IFNAME, name).view_of())
+    attrs.push_bytes(linkinfo.view_of())
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+    let code = nl_call(RTM_NEWLINK, flags, ifinfo(0, 0, 0).view_of(), attrs.view_of())?
+    check(code, "create bridge $name")?
+}
+
+pub fn create_veth(host_if: str, peer_if: str) needs { Linux } fails { Invalid } {
+    let peer_info = ifinfo(0, 0, 0)
+    peer_info.push_bytes(attr_str(IFLA_IFNAME, peer_if).view_of())
+    let peer_attr = attr(VETH_INFO_PEER, peer_info.view_of())
+    let kind = attr_str(IFLA_INFO_KIND, "veth")
+    let info_data = attr(IFLA_INFO_DATA, peer_attr.view_of())
+    let link_payload: Vec<u8> = []
+    link_payload.push_bytes(kind.view_of())
+    link_payload.push_bytes(info_data.view_of())
+    let linkinfo = attr(IFLA_LINKINFO, link_payload.view_of())
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(attr_str(IFLA_IFNAME, host_if).view_of())
+    attrs.push_bytes(linkinfo.view_of())
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+    let code = nl_call(RTM_NEWLINK, flags, ifinfo(0, 0, 0).view_of(), attrs.view_of())?
+    check(code, "create veth pair")?
+}
+
+pub fn set_link_up(name: str) needs { Linux } fails { Invalid } {
+    let idx = if_index(name)?
+    let code = nl_call(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK,
+        ifinfo(idx.to_i32(), 1, 0xffffffff).view_of(), [])?
+    check(code, "bring link up: $name")?
+}
+
+pub fn set_master(name: str, bridge: str) needs { Linux } fails { Invalid } {
+    let idx = if_index(name)?
+    let master = attr_u32(IFLA_MASTER, if_index(bridge)?)
+    let code = nl_call(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK,
+        ifinfo(idx.to_i32(), 0, 0).view_of(), master.view_of())?
+    check(code, "attach $name to $bridge")?
+}
+
+pub fn move_to_netns(name: str, netns_fd: i32) needs { Linux } fails { Invalid } {
+    let idx = if_index(name)?
+    let fdattr = attr_u32(IFLA_NET_NS_FD, netns_fd.to_u32())
+    let code = nl_call(RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK,
+        ifinfo(idx.to_i32(), 0, 0).view_of(), fdattr.view_of())?
+    check(code, "move $name to netns")?
+}
+
+pub fn delete_link(name: str) -> bool needs { Linux } {
+    let ok = try {
+        let idx = if_index(name)?
+        let code = nl_call(RTM_DELLINK, NLM_F_REQUEST | NLM_F_ACK,
+            ifinfo(idx.to_i32(), 0, 0).view_of(), [])?
+        code == 0
+    } catch {
+        Invalid { .. } => false,
+    }
+    ok
+}
+
+pub fn add_addr(name: str, ip: str, prefix: u8) needs { Linux } fails { Invalid } {
+    let idx = if_index(name)?
+    let payload: Vec<u8> = []
+    payload.push(2)
+    payload.push(prefix)
+    payload.push(0)
+    payload.push(0)
+    push_u32(mut payload, idx)
+    let raw = ipv4_bytes(ip)?
+    let local = attr(IFA_LOCAL, raw[0..4])
+    let address = attr(IFA_ADDRESS, raw[0..4])
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(local.view_of())
+    attrs.push_bytes(address.view_of())
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+    let code = nl_call(RTM_NEWADDR, flags, payload.view_of(), attrs.view_of())?
+    check(code, "assign address $ip to $name")?
+}
+
+pub fn add_default_route(name: str, gateway: str) needs { Linux } fails { Invalid } {
+    let idx = if_index(name)?
+    let payload: Vec<u8> = []
+    payload.push(2)
+    payload.push(0)
+    payload.push(0)
+    payload.push(0)
+    payload.push(254)
+    payload.push(3)
+    payload.push(0)
+    payload.push(1)
+    push_u32(mut payload, 0)
+    let raw = ipv4_bytes(gateway)?
+    let gw = attr(RTA_GATEWAY, raw[0..4])
+    let oif = attr_u32(RTA_OIF, idx)
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(gw.view_of())
+    attrs.push_bytes(oif.view_of())
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+    let code = nl_call(RTM_NEWROUTE, flags, payload.view_of(), attrs.view_of())?
+    check(code, "add default route via $gateway")?
+}
+
+fn ipv6_hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return c.to_i32() - 48 }
+    if c >= 'a' && c <= 'f' { return c.to_i32() - 87 }
+    if c >= 'A' && c <= 'F' { return c.to_i32() - 55 }
+    -1
+}
+
+fn ipv6_group(text: str) -> Option<u16> {
+    if text.len() == 0 || text.len() > 4 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let h = ipv6_hex_val(text.byte(i))
+        if h < 0 { return .None }
+        value = value * 16 + h.to_u64()
+    }
+    .Some(value.to_u16())
+}
+
+fn ipv6_v4_tail(text: str) -> Option<[u8; 4]> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 {
+        let n = std.text.parse_u64(parts[i]) ?? return .None
+        if n > 255 { return .None }
+        out[i] = n.to_u8()
+    }
+    .Some(out)
+}
+
+fn ipv6_groups(text: str, allow_v4: bool) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if text == "" { return .Some(out) }
+    let comps = text.split(":")
+    for i in 0..comps.len() {
+        let comp = comps[i]
+        if comp == "" { return .None }
+        if comp.contains(".") {
+            if !allow_v4 || i + 1 != comps.len() { return .None }
+            let v4 = ipv6_v4_tail(comp) ?? return .None
+            out.push(((v4[0].to_u16() << 8) | v4[1].to_u16()))
+            out.push(((v4[2].to_u16() << 8) | v4[3].to_u16()))
+        } else {
+            out.push(ipv6_group(comp) ?? return .None)
+        }
+    }
+    .Some(out)
+}
+
+/// Parse a strict IPv6 literal into 16 network-order bytes.
+pub fn ipv6_bytes(text: str) -> Option<[u8; 16]> {
+    let raw = text.trim()
+    if raw == "" { return .None }
+    for i in 0..raw.len() { if raw.byte(i) == 0 || raw.byte(i) == '%' { return .None } }
+    let parts = raw.split("::")
+    if parts.len() > 2 { return .None }
+    let bytes: [u8; 16] = [0; 16]
+    if parts.len() == 2 {
+        let left = ipv6_groups(parts[0], false) ?? return .None
+        let right = ipv6_groups(parts[1], true) ?? return .None
+        if left.len() + right.len() >= 8 { return .None }
+        for i in 0..left.len() {
+            bytes[i * 2] = ((left[i] >> 8) & 255).to_u8()
+            bytes[i * 2 + 1] = (left[i] & 255).to_u8()
+        }
+        let offset = 8 - right.len()
+        for i in 0..right.len() {
+            bytes[(offset + i) * 2] = ((right[i] >> 8) & 255).to_u8()
+            bytes[(offset + i) * 2 + 1] = (right[i] & 255).to_u8()
+        }
+    } else {
+        let all = ipv6_groups(parts[0], true) ?? return .None
+        if all.len() != 8 { return .None }
+        for i in 0..8 {
+            bytes[i * 2] = ((all[i] >> 8) & 255).to_u8()
+            bytes[i * 2 + 1] = (all[i] & 255).to_u8()
+        }
+    }
+    .Some(bytes)
+}
+
+pub fn add_addr6(name: str, ip: str, prefix: u8) needs { Linux } fails { Invalid } {
+    let idx = if_index(name)?
+    let raw = ipv6_bytes(ip) ?? fail Invalid { why: "invalid IPv6 address: $ip" }
+    let payload: Vec<u8> = []
+    payload.push(10)
+    payload.push(prefix)
+    payload.push(0)
+    payload.push(0)
+    push_u32(mut payload, idx)
+    let local = attr(IFA_LOCAL, raw[0..16])
+    let address = attr(IFA_ADDRESS, raw[0..16])
+    let flags_attr = attr_u32(8, 2) // IFA_F_NODAD
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(local.view_of())
+    attrs.push_bytes(address.view_of())
+    attrs.push_bytes(flags_attr.view_of())
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+    let code = nl_call(RTM_NEWADDR, flags, payload.view_of(), attrs.view_of())?
+    check(code, "assign IPv6 address $ip to $name")?
+}
+
+pub fn add_default_route6(name: str, gateway: str) needs { Linux } fails { Invalid } {
+    let idx = if_index(name)?
+    let raw = ipv6_bytes(gateway) ?? fail Invalid { why: "invalid IPv6 gateway: $gateway" }
+    let payload: Vec<u8> = []
+    payload.push(10)
+    payload.push(0)
+    payload.push(0)
+    payload.push(0)
+    payload.push(254)
+    payload.push(3)
+    payload.push(0)
+    payload.push(1)
+    push_u32(mut payload, 0)
+    let gw = attr(RTA_GATEWAY, raw[0..16])
+    let oif = attr_u32(RTA_OIF, idx)
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(gw.view_of())
+    attrs.push_bytes(oif.view_of())
+    let flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL
+    let code = nl_call(RTM_NEWROUTE, flags, payload.view_of(), attrs.view_of())?
+    check(code, "add IPv6 default route via $gateway")?
+}
+
+/// Open a process network namespace as an O_CLOEXEC file descriptor, or -1.
+/// pid <= 0 opens the caller's current network namespace.
+pub fn open_netns_pid(pid: i32) -> i32 needs { std.os.Libc } {
+    let path = if pid <= 0 { "/proc/self/ns/net" } else { "/proc/$pid/ns/net" }
+    let fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    } catch { std.os.Errno { .. } => return -1 }
+    std.os.into_raw(move fd)
+}
+
+fn set_netns(fd: i32) needs { Linux } fails { Invalid } {
+    let ok = try {
+        let _ = Linux.setns(fd, 0x40000000)?
+        true
+    } catch { std.os.Errno { code } => fail Invalid { why: "setns network namespace failed: errno $code" } }
+    let _ = ok
+}
+
+/// Create a veth pair in the caller's network namespace, move peer_if into the
+/// target network namespace at netns_fd, attach host_if to bridge, then assign
+/// IPv4/IPv6 addresses to peer_if and bring both ends up. Best-effort rollback
+/// deletes host_if (and thus its peer) if any step fails.
+pub fn attach_netns_link(veth_host: str, peer_if: str, bridge: str, netns_fd: i32,
+    ip: str, prefix: u8, ip6: str, ip6_prefix: u8)
+    needs { Linux, std.os.Libc } fails { Invalid }
+{
+    if veth_host == "" || peer_if == "" || bridge == "" { fail Invalid { why: "invalid network attachment" } }
+    if link_exists(veth_host) { fail Invalid { why: "host interface already exists: $veth_host" } }
+    create_veth(veth_host, peer_if)?
+    let own = open_netns_pid(0)
+    if own < 0 {
+        let _ = delete_link(veth_host)
+        fail Invalid { why: "cannot open current network namespace" }
+    }
+    let failed = ""
+    let configured = try {
+        move_to_netns(peer_if, netns_fd)?
+        set_master(veth_host, bridge)?
+        set_link_up(veth_host)?
+        set_netns(netns_fd)?
+        add_addr(peer_if, ip, prefix)?
+        if ip6 != "" { add_addr6(peer_if, ip6, ip6_prefix)? }
+        set_link_up(peer_if)?
+        true
+    } catch { Invalid { why } => { failed = why.clone(); false } }
+    let restore_err = ""
+    let restored = try {
+        set_netns(own)?
+        true
+    } catch { Invalid { why } => { restore_err = why.clone(); false } }
+    let _ = Linux.close(own)
+    if !restored {
+        let _ = delete_link(veth_host)
+        fail Invalid { why: restore_err }
+    }
+    if !configured {
+        let _ = delete_link(veth_host)
+        fail Invalid { why: failed }
+    }
+}
+
+pub fn detach_netns_link(veth_host: str) -> bool needs { Linux } {
+    if veth_host == "" { return true }
+    if !link_exists(veth_host) { return true }
+    delete_link(veth_host)
+}
+
+
+/// Poll two descriptors for input/hangup/error and return a bitmask (bit 0 =
+/// first descriptor ready, bit 1 = second). Used by BuildKit session children
+/// that multiplex a control socket and the reversed HTTP/2 connection.
+pub fn poll_two(first: i32, second: i32, timeout_ms: i32) -> i32 needs { Linux } {
+    let fds: [PollFd; 2] = [
+        PollFd { fd: first, events: 1, revents: 0 },
+        PollFd { fd: second, events: 1, revents: 0 },
+    ]
+    let n = Linux.poll(mut fds, 2, timeout_ms) ?? 0
+    if n <= 0 { return 0 }
+    let mask: i32 = 0
+    if (fds[0].revents & 0x1f) != 0 { mask |= 1 }
+    if (fds[1].revents & 0x1f) != 0 { mask |= 2 }
+    return mask
+}

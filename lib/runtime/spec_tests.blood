@@ -1,0 +1,110 @@
+namespace runtime
+
+test "resolve_argv keeps entrypoint and replaces cmd with user arguments" {
+    let config = bpack.RunConfig {
+        entrypoint: ["/bin/app"],
+        cmd: ["serve", "--port", "80"],
+        env: [],
+        working_dir: "/",
+        user: "",
+        stop_signal: "",
+    }
+    let defaults = resolve_argv(config, [])
+    assert defaults.len() == 4 && defaults[0] == "/bin/app" && defaults[1] == "serve" && defaults[3] == "80"
+    let overridden = resolve_argv(config, ["echo", "hi"])
+    assert overridden.len() == 3 && overridden[1] == "echo" && overridden[2] == "hi"
+    let no_entry = bpack.RunConfig {
+        entrypoint: [],
+        cmd: ["old"],
+        env: [],
+        working_dir: "/",
+        user: "",
+        stop_signal: "",
+    }
+    let replaced = resolve_argv(no_entry, ["sh"])
+    assert replaced.len() == 1 && replaced[0] == "sh"
+    let empty = resolve_argv(no_entry, [])
+    assert empty.len() == 1 && empty[0] == "old"
+}
+
+test "merge_env replaces existing keys and appends new ones" {
+    let base: Vec<str> = ["PATH=/bin", "A=1", "B=2"]
+    let extra: Vec<str> = ["A=9", "C=3"]
+    let merged = merge_env(base, extra)
+    assert merged.len() == 4
+    assert merged[0] == "PATH=/bin"
+    assert merged[1] == "A=9"
+    assert merged[2] == "B=2"
+    assert merged[3] == "C=3"
+}
+
+test "ensure_path adds the default PATH only when missing" {
+    let no_path: Vec<str> = ["A=1"]
+    let added = ensure_path(no_path)
+    assert added.len() == 2 && added[1].starts_with("PATH=/usr/local/sbin")
+    let with_path: Vec<str> = ["PATH=/custom", "A=1"]
+    let kept = ensure_path(with_path)
+    assert kept.len() == 2 && kept[0] == "PATH=/custom"
+}
+
+test "parse_user resolves numeric and named users from image files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.os.temp_dir(std.sys.temp_dir(), "runtime")?
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        std.sys.Fs.make_dir_all("$temp/etc")?
+        std.sys.write_text("$temp/etc/passwd", "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000:app:/app:/bin/sh\n")?
+        std.sys.write_text("$temp/etc/group", "root:x:0:\nstaff:x:50:app\n")?
+        let root = parse_user(temp, "")?
+        assert root.uid == 0 && root.gid == 0
+        let numeric = parse_user(temp, "1234:5678")?
+        assert numeric.uid == 1234 && numeric.gid == 5678
+        let named = parse_user(temp, "app")?
+        assert named.uid == 1000 && named.gid == 1000
+        let with_group = parse_user(temp, "app:staff")?
+        assert with_group.uid == 1000 && with_group.gid == 50
+        let numeric_entry = parse_user(temp, "1000")?
+        assert numeric_entry.uid == 1000 && numeric_entry.gid == 1000
+        let unknown = try { parse_user(temp, "nobody")?; false } catch {
+            Invalid { why } => why.contains("user not found"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            std.Malformed { at } => fail std.Malformed { at },
+        }
+        assert unknown
+    }
+}
+
+test "check_mapped_ids allows non-root only with subordinate ranges" {
+    let nobody = UserIds { uid: 1000, gid: 1000 }
+    let no_helper = IdMap {}
+    assert (try check_mapped_ids(nobody, true, no_helper)) is .Err
+    let mapped = IdMap {
+        uid_start: 100000,
+        uid_count: 65536,
+        gid_start: 100000,
+        gid_count: 65536,
+        uid_helper: "/usr/bin/newuidmap",
+        gid_helper: "/usr/bin/newgidmap",
+        use_helper: true,
+    }
+    assert (try check_mapped_ids(nobody, true, mapped)) is .Ok
+    assert (try check_mapped_ids(UserIds { uid: 70000, gid: 1000 }, true, mapped)) is .Err
+    assert (try check_mapped_ids(nobody, false, no_helper)) is .Ok
+    let root = UserIds { uid: 0, gid: 0 }
+    assert (try check_mapped_ids(root, true, no_helper)) is .Ok
+}
+
+test "ensure_workdir creates nested directories and rejects parent traversal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.os.temp_dir(std.sys.temp_dir(), "runtime")?
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        std.sys.Fs.make_dir_all("$temp/root")?
+        ensure_workdir("$temp/root", "/app/data")?
+        assert std.sys.Fs.exists("$temp/root/app/data")?
+        assert std.sys.Fs.stat("$temp/root/app/data")?.kind is .Dir
+        let bad = try { ensure_workdir("$temp/root", "/app/../etc")?; false } catch {
+            Invalid { .. } => true,
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert bad
+    }
+}

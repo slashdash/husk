@@ -1,0 +1,245 @@
+namespace husk
+
+test "hosts snapshots preserve inode, peer order and network boundaries across removal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.SleepSys } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "hosts")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let a = container_path(home, "a")
+        let b = container_path(home, "b")
+        let c = container_path(home, "c")
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        std.sys.Fs.make_dir_all(c)?
+        save_config(a, ContainerConfig { name: "a", network: "bridge", ip: "10.88.0.2", ip6: "fd00::2", hostname: "a" })?
+        save_config(b, ContainerConfig { name: "b", network: "bridge", ip: "10.88.0.3", hostname: "two names",
+            attachments: [NetworkAttachment { network: "other", ip: "10.99.0.3" }] })?
+        save_config(c, ContainerConfig { name: "c", network: "bridge", network_name: "other", ip: "10.99.0.4", hostname: "third" })?
+        sync_bridge_hosts(home)
+        let path = container_hosts_file(a)
+        let inode = std.sys.Fs.stat(path)?.inode
+        let local = "127.0.0.1 localhost\n::1 localhost\n"
+        assert std.sys.Fs.read_text(path)? == "${local}10.88.0.2 a\n10.88.0.3 b\nfd00::2 a\n"
+        assert std.sys.Fs.read_text(container_hosts_file(b))? == "${local}10.88.0.2 a\n10.88.0.3 b\n10.99.0.3 b\n10.99.0.4 third c\nfd00::2 a\n"
+        assert std.sys.Fs.read_text(container_hosts_file(c))? == "${local}10.99.0.3 b\n10.99.0.4 third c\n"
+        auto_remove_container(home, b)
+        assert std.sys.Fs.stat(path)?.inode == inode
+        assert std.sys.Fs.read_text(path)? == "${local}10.88.0.2 a\nfd00::2 a\n"
+        assert !hosts_token("bad\nalias") && !hosts_token("#comment")
+    }
+}
+
+test "port mappings parse, default to tcp, and reject duplicates" {
+    let a = parse_port("8080:80")?
+    assert a.host == 8080 && a.container == 80 && a.proto == "tcp"
+    let b = parse_port("5353:53/udp")?
+    assert b.host == 5353 && b.container == 53 && b.proto == "udp"
+    assert (try parse_port("0:80")) is .Err
+    assert (try parse_port("8080:70000")) is .Err
+    assert (try parse_port("8080:80/sctp")) is .Err
+    assert (try parse_port("8080")) is .Err
+    let bound = parse_port("127.0.0.1:8080:80/tcp")?
+    assert bound.host_ip == "127.0.0.1" && bound.host == 8080 && bound.container == 80
+    let bound6 = parse_port("[::1]:8080:80/tcp")?
+    assert bound6.host_ip == "::1" && bound6.host == 8080 && bound6.container == 80
+    assert normalize_ports(["[::1]:8080:80"])?[0] == "[::1]:8080:80/tcp"
+    assert (try parse_port("[::1:8080:80")) is .Err
+    assert (try parse_port("[fd00::1%lo]:8080:80")) is .Err
+    assert (try parse_port("999.1.1.1:8080:80")) is .Err
+    let normalized = normalize_ports(["8080:80", "5353:53/UDP", "127.0.0.1:8081:81"])?
+    assert normalized.len() == 3 && normalized[0] == "8080:80/tcp" && normalized[1] == "5353:53/udp"
+    assert normalized[2] == "127.0.0.1:8081:81/tcp"
+    assert (try normalize_ports(["8080:80", "8080:81/tcp"])) is .Err
+}
+
+test "network modes resolve by privilege and reject bad modes" {
+    assert resolve_network("", true)? == "bridge"
+    assert resolve_network("", false)? == "none"
+    assert resolve_network("host", false)? == "host"
+    assert resolve_network("none", true)? == "none"
+    assert resolve_network("bridge", false)? == "bridge"
+    assert (try resolve_network("overlay", true)) is .Err
+}
+
+test "restore batches port DNAT and forward rules into one ruleset" {
+    let ports: Vec<PortMap> = [PortMap { host: 8080, container: 80, proto: "tcp" }, PortMap { host: 5353, container: 53, proto: "udp" }]
+    let rules = port_rules_action("abcd1234", "10.88.0.2", ports, "-A")
+    assert rules.starts_with("*nat\n")
+    assert rules.contains("-A PREROUTING -p tcp --dport 8080 -m comment --comment husk-abcd1234 -j DNAT --to-destination 10.88.0.2:80\n")
+    assert rules.contains("-A OUTPUT -p udp --dport 5353 -m comment --comment husk-abcd1234 -j DNAT --to-destination 10.88.0.2:53\n")
+    assert rules.contains("*filter\n")
+    assert rules.contains("-A FORWARD -p tcp -d 10.88.0.2 --dport 80 -m comment --comment husk-abcd1234 -j ACCEPT\n")
+    assert rules.ends_with("COMMIT\n")
+    let bound_rules = port_rules_action("abcd1234", "10.88.0.2", [PortMap { host_ip: "127.0.0.1", host: 8081, container: 81, proto: "tcp" }], "-A")
+    assert bound_rules.contains("-A PREROUTING -d 127.0.0.1 -p tcp --dport 8081")
+}
+
+test "restore batches base bridge NAT and forwarding rules" {
+    let rules = bridge_rules_action("husk0", "10.88.0.0/16", "-A")
+    assert rules.contains("*nat\n-A POSTROUTING -s 10.88.0.0/16 -m comment --comment husk-bridge-nat-10.88.0.0/16 -j MASQUERADE\nCOMMIT\n")
+    assert rules.contains("*filter\n-A FORWARD -i husk0 -m comment --comment husk-bridge-in-husk0 -j ACCEPT\n-A FORWARD -o husk0 -m comment --comment husk-bridge-out-husk0 -j ACCEPT\nCOMMIT\n")
+}
+
+test "apply_rules_restore runs the restore program and cleans its temp file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, runtime.Linux } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-rules")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all(base)?
+        assert apply_rules_restore("/bin/true", base, "*nat\nCOMMIT\n")
+        assert !(std.sys.Fs.exists("$base/iptables.rules") ?? true)
+        assert !apply_rules_restore("/bin/false", base, "*nat\nCOMMIT\n")
+        assert !(std.sys.Fs.exists("$base/iptables.rules") ?? true)
+        assert !apply_rules_restore("", base, "*nat\nCOMMIT\n")
+    }
+}
+
+test "custom networks allocate unique /24 defaults and IPAM skips gateway" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "husk-netipam")?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.make_dir_all(base)?
+        let n1 = NetworkConfig { name: "n1", id: network_id("n1"), driver: "bridge" }
+        create_network(base, n1)?
+        let got1 = find_network(base, "n1") ?? fail runtime.Invalid { why: "missing n1" }
+        assert got1.subnet == "10.89.0.0/24" && got1.gateway == "10.89.0.1"
+        assert got1.ip6_subnet == "fd00:10:89:0::/64" && got1.ip6_gateway == "fd00:10:89:0::1"
+        let n2 = NetworkConfig { name: "n2", id: network_id("n2"), driver: "bridge" }
+        create_network(base, n2)?
+        let got2 = find_network(base, "n2") ?? fail runtime.Invalid { why: "missing n2" }
+        assert got2.subnet == "10.89.1.0/24" && got2.gateway == "10.89.1.1"
+        assert got2.ip6_subnet == "fd00:10:89:1::/64" && got2.ip6_gateway == "fd00:10:89:1::1"
+        let v6net = NetworkConfig { name: "v6", id: network_id("v6"), driver: "bridge", subnet: "10.90.0.0/24", ip6_subnet: "fd00:90::/64" }
+        create_network(base, v6net)?
+        let gotv6 = find_network(base, "v6") ?? fail runtime.Invalid { why: "missing v6" }
+        assert gotv6.ip6_subnet == "fd00:90::/64" && gotv6.ip6_gateway == "fd00:90::1"
+        let bad6 = try {
+            let _ = create_network(base, NetworkConfig { name: "bad6", id: network_id("bad6"), driver: "bridge", subnet: "10.91.0.0/24", ip6_subnet: "fd00:91::/48" })?
+            false
+        } catch { runtime.Invalid { .. } => true, std.sys.IoError { .. } => false }
+        assert bad6
+        let badgw6 = try {
+            let _ = create_network(base, NetworkConfig { name: "badgw6", id: network_id("badgw6"), driver: "bridge", subnet: "10.92.0.0/24", ip6_subnet: "fd00:92::/64", ip6_gateway: "fd00:93::1" })?
+            false
+        } catch { runtime.Invalid { .. } => true, std.sys.IoError { .. } => false }
+        assert badgw6
+        assert parse_cidr("10.77.5.0/24") is .Some(_)
+        assert parse_cidr("10.77.0.0/16") is .Some(_)
+        assert parse_cidr("10.77.5.0/8") is .None
+        let bad = try { let _ = create_network(base, NetworkConfig { name: "bad", id: network_id("bad"), driver: "bridge", subnet: "10.1.0.0/8" })?; false } catch {
+            runtime.Invalid { .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        assert bad
+        std.sys.Fs.make_dir_all(container_path(base, "c1"))?
+        save_config(container_path(base, "c1"), ContainerConfig { name: "c1", image: "img", ip: "10.89.0.2", network_name: "n1", networks: ["n1"] })?
+        let ip = allocate_network_ip(base, got1) ?? fail runtime.Invalid { why: "no ip" }
+        assert ip == "10.89.0.3"
+        let att_cfg = ContainerConfig {
+            name: "c2", image: "img", network: "bridge", network_name: "bridge",
+            ip: "10.88.0.2", network_prefix: 16,
+            attachments: [NetworkAttachment {
+                network: "n1", ip: "10.89.0.3", ip6: "fd00:10:89:0::3", prefix: 24,
+                subnet: "10.89.0.0/24", gateway: "10.89.0.1", gateway6: "fd00:10:89:0::1",
+                bridge: "husk12345678", iface: "eth2", veth_host: "ba123456782",
+            }],
+        }
+        std.sys.Fs.make_dir_all(container_path(base, "c2"))?
+        save_config(container_path(base, "c2"), att_cfg)?
+        let ip2 = allocate_network_ip(base, got1) ?? fail runtime.Invalid { why: "no ip2" }
+        assert ip2 == "10.89.0.4"
+        assert network_containers(base, "n1").contains("c2")
+        let (aip, aip6, aprefix) = container_network_address(att_cfg, "n1")
+        assert aip == "10.89.0.3" && aip6 == "fd00:10:89:0::3" && aprefix == 24
+        let (pip, pip6, pprefix) = container_network_address(att_cfg, "bridge")
+        assert pip == "10.88.0.2" && pip6 == "" && pprefix == 16
+    }
+}
+
+test "rootless hub network request JSON round-trips" {
+    let op = runtime.HubNetOp {
+        op: "attach", iface: "eth2", veth_host: "ba123456782", bridge: "husk12345678",
+        gateway6: "fd00:10:89:0::1", ip: "10.89.0.3", prefix: 24,
+        ip6: "fd00:10:89:0::3", ip6_prefix: 64,
+    }
+    let raw = std.json.encode(op)
+    let got = std.json.decode<runtime.HubNetOp>(raw) ?? fail runtime.Invalid { why: "hub net op decode failed" }
+    assert got.op == "attach" && got.iface == "eth2" && got.veth_host == "ba123456782"
+    assert got.bridge == "husk12345678" && got.gateway6 == "fd00:10:89:0::1"
+    assert got.ip == "10.89.0.3" && got.prefix == 24 && got.ip6 == "fd00:10:89:0::3"
+    assert got.ip6_prefix == 64
+}
+
+test "restore batches rule deletion and rootless subnet addressing" {
+    let ports: Vec<PortMap> = [PortMap { host: 8080, container: 80, proto: "tcp" }]
+    let rules = port_rules_action("abcd1234", "10.88.0.2", ports, "-D")
+    assert rules.contains("-D PREROUTING -p tcp --dport 8080 -m comment --comment husk-abcd1234 -j DNAT --to-destination 10.88.0.2:80\n")
+    assert rules.contains("-D FORWARD -p tcp -d 10.88.0.2 --dport 80 -m comment --comment husk-abcd1234 -j ACCEPT\n")
+    let bridge = bridge_rules_action("husk12345678", "10.89.4.0/24", "-D")
+    assert bridge.contains("-D POSTROUTING -s 10.89.4.0/24 -m comment --comment husk-bridge-nat-10.89.4.0/24 -j MASQUERADE\n")
+    assert bridge.contains("-D FORWARD -i husk12345678 -m comment --comment husk-bridge-in-husk12345678 -j ACCEPT\n")
+    assert bridge.contains("-D FORWARD -o husk12345678 -m comment --comment husk-bridge-out-husk12345678 -j ACCEPT\n")
+    let cfg = ContainerConfig { name: "c", image: "img", network_subnet: "10.89.4.0/24" }
+    assert rootless_resolv_conf_for("pasta", cfg) == "nameserver 10.0.2.3\n"
+    let plain = ContainerConfig { name: "c", image: "img" }
+    assert rootless_resolv_conf_for("pasta", plain) == "nameserver 10.0.2.3\n"
+    let v6cfg = ContainerConfig { name: "c", image: "img", ip6: "fd00:10:88:0::2" }
+    assert rootless_resolv_conf_for("pasta", v6cfg) == "nameserver 10.0.2.3\nnameserver fd00:2::3\n"
+    assert rootless_resolv_conf_for("slirp4netns", v6cfg) == "nameserver 10.0.2.3\nnameserver fd00::3\n"
+    assert rootless_resolv_conf_for("slirp4netns", plain) == "nameserver 10.0.2.3\n"
+    assert ipv6_subnet_for_v4("10.89.4.0/24") == "fd00:10:89:4::/64"
+    assert ipv6_gateway_for_v4("10.88.0.0/16") == "fd00:10:88:0::1"
+    assert ipv6_for_ipv4("10.88.0.0/16", "10.88.3.5") == "fd00:10:88:0::305"
+}
+
+test "rootless hub launch request JSON round-trips" {
+    let mounts: Vec<runtime.Mount> = [runtime.Mount { source: "/host/a", target: "/a", read_only: true }]
+    let spec = runtime.Launch {
+        rootfs: "/r",
+        cwd: "/",
+        argv: ["/hello", "sleep"],
+        env: ["A=1"],
+        hostname: "hubnet",
+        user: runtime.UserIds { uid: 1000, gid: 1000 },
+        network: "bridge",
+        bridge: "husk12345678",
+        veth_host: "bh12345678",
+        veth_peer: "eth0",
+        ip: "10.89.0.2",
+        prefix: 24,
+        network_gate: "/tmp/gate",
+        shared_network: true,
+        mounts,
+    }
+    let request = runtime.HubRequest { spec, stdio_pid: 42 }
+    let raw = std.json.encode(request)
+    let got = std.json.decode<runtime.HubRequest>(raw) ?? fail runtime.Invalid { why: "hub request decode failed" }
+    assert got.stdio_pid == 42
+    assert got.spec.shared_network
+    assert got.spec.bridge == "husk12345678" && got.spec.veth_peer == "eth0"
+    assert got.spec.ip == "10.89.0.2" && got.spec.prefix == 24
+    assert got.spec.argv.len() == 2 && got.spec.argv[1] == "sleep"
+    assert got.spec.mounts.len() == 1 && got.spec.mounts[0].read_only
+}
+
+test "nftables netlink probe request and comment matching" {
+    assert iptables_version_uses_nft("iptables v1.8.11 (nf_tables)")
+    assert iptables_version_uses_nft("/usr/sbin/xtables-nft-multi")
+    assert !iptables_version_uses_nft("iptables v1.8.7 (legacy)")
+    let msg = runtime.nft_getrule_message(2, "nat", "POSTROUTING")
+    assert msg.len() > 16
+    assert msg[16] == 2
+    assert msg[17] == 0
+    assert msg[4] == 0x07 && msg[5] == 0x0a
+    assert runtime.nft_rule_message_has_comment(msg.view_of(), "nat")
+    assert runtime.nft_rule_message_has_comment(msg.view_of(), "POSTROUTING")
+    assert !runtime.nft_rule_message_has_comment(msg.view_of(), "husk-bridge-nat")
+    let synthetic = "rule-data\ncomment\x00husk-bridge-nat-10.89.4.0/24\x00end"
+    assert runtime.nft_rule_message_has_comment(synthetic, "husk-bridge-nat-10.89.4.0/24")
+    assert !runtime.nft_rule_message_has_comment(synthetic, "husk-bridge-nat-10.89.5.0/24")
+}
+
+test "host command output capture is available for backend detection" {
+    provide { std.os.Libc, runtime.Linux } {
+        let out = runtime.run_command_output(["/bin/echo", "nft-ok"]) ?? ""
+        assert out.trim() == "nft-ok"
+    }
+}

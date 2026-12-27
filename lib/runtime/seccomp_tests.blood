@@ -1,0 +1,21 @@
+namespace runtime
+
+test "seccomp profiles compile into expected action codes" {
+    assert syscall_number("open") == .Some(2)
+    assert syscall_number("mkdir") == .Some(83)
+    assert syscall_number("execve") == .Some(59)
+    assert syscall_number("definitely_not_a_syscall") is .None
+    assert seccomp_profile_valid("")
+    assert seccomp_profile_valid("unconfined")
+    let allow = "{\"defaultAction\":\"SCMP_ACT_ERRNO\",\"errnoRet\":13,\"syscalls\":[{\"names\":[\"open\",\"read\",\"write\"],\"action\":\"SCMP_ACT_ALLOW\"}]}"
+    assert seccomp_profile_valid(allow)
+    let parsed = seccomp_entries(allow) ?? fail std.os.Errno { code: std.os.EINVAL }
+    assert parsed.0 == 0x0005000d
+    assert parsed.1.len() == 3
+    let deny = "{\"defaultAction\":\"SCMP_ACT_ALLOW\",\"syscalls\":[{\"names\":[\"mkdirat\"],\"action\":\"SCMP_ACT_ERRNO\",\"errnoRet\":1}]}"
+    let parsed2 = seccomp_entries(deny) ?? fail std.os.Errno { code: std.os.EINVAL }
+    assert parsed2.0 == 0x7fff0000
+    assert parsed2.1.len() == 1 && parsed2.1[0].0 == 258 && parsed2.1[0].1 == 0x00050001
+    assert !seccomp_profile_valid("{\"defaultAction\":\"BOGUS\"}")
+    assert !seccomp_profile_valid("not json")
+}

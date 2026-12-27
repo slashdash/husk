@@ -1,0 +1,70 @@
+namespace bpack
+
+fn run_image_fixture(store: str, tag: str) -> str
+    needs { std.sys.Fs } fails { oci.Invalid, std.sys.IoError }
+{
+    let full = oci.full_name(tag)?
+    let dir = "$store/$full"
+    let opts = oci.Options {
+        tag: full.clone(),
+        entry: ["/bin/echo"],
+        args: ["hello"],
+        env: ["PATH=/bin:/usr/bin", "GREETING=hi"],
+        cwd: "/app",
+        user: "1000:1001",
+    }
+    let layer = oci.pack(opts, [oci.File { path: "/hello.txt", data: std.bytes.of_str("world"), mode: 420 }])?
+    let image = oci.describe(opts, layer)
+    store_image(opts, layer, image, dir)?
+    full
+}
+
+test "prepare_run extracts a local OCI image into a fresh rootfs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, LinuxAttrs, LinuxBuild, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, DNS, RegistryDNS } {
+        let base = temp_root(std.sys.temp_dir())?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let store = "$base/store"
+        let _ = run_image_fixture(store, "demo:local")?
+        let container = "$base/container"
+        let prepared = prepare_run(store, "demo:local", "", false, container, false)?
+        assert prepared.lower == "" && prepared.upper == "" && prepared.work == ""
+        assert prepared.rootfs == "$container/rootfs"
+        assert prepared.config.entrypoint.len() == 1 && prepared.config.entrypoint[0] == "/bin/echo"
+        assert prepared.config.cmd.len() == 1 && prepared.config.cmd[0] == "hello"
+        assert prepared.config.working_dir == "/app"
+        assert prepared.config.user == "1000:1001"
+        assert prepared.config.env.len() == 2 && prepared.config.env[0] == "PATH=/bin:/usr/bin"
+        assert std.sys.Fs.read_text("${prepared.rootfs}/hello.txt")? == "world"
+        assert std.sys.Fs.stat("${prepared.rootfs}/app")?.kind is .Dir
+        assert std.sys.Fs.stat("${prepared.rootfs}/proc")?.kind is .Dir
+        assert std.sys.Fs.stat("${prepared.rootfs}/dev")?.kind is .Dir
+        assert std.sys.Fs.exists("${prepared.rootfs}/etc/hosts")?
+        let again = try { prepare_run(store, "demo:local", "", false, container, false)?; false } catch {
+            oci.Invalid { why } => why.contains("must be empty"),
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        assert again
+    }
+}
+
+test "prepare_run overlay keeps the image in the shared lower cache" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, LinuxAttrs, LinuxBuild, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, DNS, RegistryDNS } {
+        let base = temp_root(std.sys.temp_dir())?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let store = "$base/store"
+        let _ = run_image_fixture(store, "demo:overlay")?
+        let container = "$base/container"
+        let prepared = prepare_run(store, "demo:overlay", "", false, container, true)?
+        assert prepared.lower != "" && prepared.lower.starts_with("$store/.cache/roots/")
+        assert prepared.upper == "$container/upper" && prepared.work == "$container/work"
+        assert prepared.rootfs == "$container/rootfs"
+        assert std.sys.Fs.read_text("${prepared.lower}/hello.txt")? == "world"
+        assert std.sys.Fs.list(prepared.rootfs)?.len() == 0
+        assert std.sys.Fs.stat(prepared.upper)?.kind is .Dir
+        assert std.sys.Fs.stat(prepared.work)?.kind is .Dir
+        // A second container reuses the same immutable lower tree.
+        let container2 = "$base/container2"
+        let prepared2 = prepare_run(store, "demo:overlay", "", false, container2, true)?
+        assert prepared2.lower == prepared.lower
+    }
+}

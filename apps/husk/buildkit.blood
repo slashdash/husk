@@ -1,0 +1,966 @@
+namespace husk
+
+struct CliBuild {
+    context: str = ""
+    file: str = ""
+    tag: str = ""
+    extra_tags: Vec<str> = []
+    build_args: Vec<str> = []
+    labels: Vec<str> = []
+    target: str = ""
+    platform: str = ""
+    iidfile: str = ""
+    output: str = ""
+    nocache: bool = false
+    pull: bool = false
+    push: bool = false
+}
+
+struct SolveRequest {
+    frontend: str = ""
+    session: str = ""
+    context_dir: str = ""
+    dockerfile_dir: str = ""
+    context_url: str = ""
+    filename: str = ""
+    tags: Vec<str> = []
+    build_args: Vec<str> = []
+    labels: Vec<str> = []
+    target: str = ""
+    platform: str = ""
+    exporter_type: str = ""
+    output_dest: str = ""
+    nocache: bool = false
+    pull: bool = false
+    push: bool = false
+    has_attrs: bool = false
+}
+
+struct BuildOutcome {
+    ok: bool = false
+    message: str = ""
+    response: Vec<u8> = []
+}
+
+fn peer_pid(fd: i32) -> i32 needs { std.os.Libc } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    let len = std.os.SockLen { len: 128 }
+    try {
+        let _ = std.os.Libc.getsockopt(fd, 1, 17, mut value, mut len)?
+        value.load_u32_le(0).to_i32()
+    } catch {
+        std.os.Errno { .. } => -1,
+    }
+}
+
+fn build_opt_value(args: Vec<str>, key: str, index: u64) -> str fails { runtime.Invalid } {
+    let token = args[index]
+    if token.contains("=") {
+        let pair = token.split_once("=") ?? return ""
+        return pair.after.clone()
+    }
+    if index + 1 >= args.len() { fail runtime.Invalid { why: "missing value for $key" } }
+    args[index + 1].clone()
+}
+
+fn parse_buildx_cli(pid: i32) -> CliBuild needs { std.sys.Fs } fails { runtime.Invalid, std.sys.IoError } {
+    if pid <= 0 { fail runtime.Invalid { why: "cannot identify Docker CLI process for BuildKit request" } }
+    let raw = std.sys.Fs.read_regular_bounded("/proc/$pid/cmdline", 1048576)?
+    let text = raw.into_str_lossy()
+    let parts = text.split("\0")
+    let words: Vec<str> = []
+    for part in parts { if part != "" { words.push(part.clone()) } }
+    let build_at: i64 = -1
+    for i in 0..words.len() {
+        let w = words[i]
+        if w == "build" || w == "b" { build_at = i.to_i64(); break }
+    }
+    if build_at < 0 { fail runtime.Invalid { why: "unsupported BuildKit frontend request (no docker build command in peer CLI)" } }
+    let out = CliBuild {}
+    let i = build_at.to_u64() + 1
+    while i < words.len() {
+        let token = words[i]
+        if token == "--" {
+            i += 1
+            if i < words.len() { out.context = words[i].clone(); i += 1 }
+            continue
+        }
+        if token == "-" {
+            out.context = token.clone()
+            i += 1
+            continue
+        }
+        if token.starts_with("-") {
+            let key = token.split_once("=") ?? std.text.Pair { before: token.clone(), after: "" }
+            let name = key.before
+            if name == "-t" || name == "--tag" {
+                let value = build_opt_value(words, name, i)?
+                if out.tag == "" { out.tag = value.clone() } else { out.extra_tags.push(value.clone()) }
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "-f" || name == "--file" {
+                out.file = build_opt_value(words, name, i)?
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "--build-arg" {
+                out.build_args.push(build_opt_value(words, name, i)?)
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "--label" {
+                out.labels.push(build_opt_value(words, name, i)?)
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "--target" {
+                out.target = build_opt_value(words, name, i)?
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "--platform" {
+                out.platform = build_opt_value(words, name, i)?
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "--iidfile" {
+                out.iidfile = build_opt_value(words, name, i)?
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "--no-cache" || name == "--pull" || name == "--load" || name == "--quiet" || name == "-q" {
+                if name == "--no-cache" { out.nocache = true }
+                if name == "--pull" { out.pull = true }
+                i += 1
+                continue
+            }
+            if name == "--progress" || name == "--network" || name == "--policy" {
+                if name == "--policy" {
+                    let policy_value = build_opt_value(words, name, i)?
+                    if policy_value != "disabled=true" {
+                        fail runtime.Invalid { why: "unsupported docker build --policy value: $policy_value" }
+                    }
+                }
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "-o" || name == "--output" {
+                out.output = build_opt_value(words, name, i)?
+                i += if token.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if name == "--push" { out.push = true; i += 1; continue }
+            fail runtime.Invalid { why: "unsupported build option: $token" }
+        }
+        out.context = token.clone()
+        i += 1
+    }
+    if out.context == "" { fail runtime.Invalid { why: "build context is required" } }
+    out
+}
+
+fn read_cli_cwd(pid: i32) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_link("/proc/$pid/cwd")?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn pb_read_varint(data: [u8], start: u64) -> (u64, u64) fails { runtime.Invalid } {
+    let at = start
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= data.len() { fail runtime.Invalid { why: "truncated BuildKit request" } }
+        let byte = data[at]
+        at += 1
+        value |= (byte & 0x7f).to_u64() << shift
+        if (byte & 0x80) == 0 { return (value, at) }
+        shift += 7
+        if shift >= 64 { fail runtime.Invalid { why: "oversized BuildKit request varint" } }
+    }
+}
+
+fn pb_next_field(data: [u8], at: u64, what: str) -> (u64, u64, [u8], u64) fails { runtime.Invalid } {
+    let (tag, next) = pb_read_varint(data, at)?
+    let field = tag >> 3
+    let wire = tag & 7
+    if wire == 2 {
+        let (len, start) = pb_read_varint(data, next)?
+        if len > data.len() - start { fail runtime.Invalid { why: "truncated BuildKit $what" } }
+        return (field, wire, data[start..start + len], start + len)
+    }
+    if wire == 0 {
+        let (_, end) = pb_read_varint(data, next)?
+        return (field, wire, data[0..0], end)
+    }
+    if wire == 1 {
+        if data.len() - next < 8 { fail runtime.Invalid { why: "truncated BuildKit $what" } }
+        return (field, wire, data[0..0], next + 8)
+    }
+    if wire == 5 {
+        if data.len() - next < 4 { fail runtime.Invalid { why: "truncated BuildKit $what" } }
+        return (field, wire, data[0..0], next + 4)
+    }
+    fail runtime.Invalid { why: "unsupported BuildKit protobuf wire type $wire" }
+}
+
+fn pb_utf8(data: [u8]) -> str fails { runtime.Invalid } {
+    std.text.from_utf8_slice(data) ?? fail runtime.Invalid { why: "invalid UTF-8 in BuildKit request" }
+}
+
+fn pb_parse_map_entry(data: [u8]) -> (str, str) fails { runtime.Invalid } {
+    let key = ""
+    let value = ""
+    let at: u64 = 0
+    while at < data.len() {
+        let (field, wire, bytes, next) = pb_next_field(data, at, "map entry")?
+        at = next
+        if wire == 2 {
+            let text = pb_utf8(bytes)?
+            if field == 1 { key = text } else if field == 2 { value = text }
+        }
+    }
+    (key, value)
+}
+
+fn add_unique(mut items: Vec<str>, value: str) {
+    for item in items { if item == value { return } }
+    items.push(value.clone())
+}
+
+fn add_tag(mut req: SolveRequest, value: str) {
+    for part in value.split(",") {
+        let tag = part.trim()
+        if tag != "" { add_unique(mut req.tags, tag) }
+    }
+}
+
+fn apply_exporter_attr(key: str, value: str, mut req: SolveRequest) {
+    if key == "name" { add_tag(mut req, value); return }
+    if key == "type" { if value != "" && value != "moby" && value != "docker" { req.exporter_type = value.clone() }; return }
+    if key == "dest" || key == "output" { req.output_dest = value.clone(); return }
+    if key == "push" {
+        if value == "" || value == "true" || value == "1" { req.push = true }
+        return
+    }
+}
+
+fn parse_exporter(data: [u8], mut req: SolveRequest) fails { runtime.Invalid } {
+    let at: u64 = 0
+    while at < data.len() {
+        let (field, wire, value, next) = pb_next_field(data, at, "exporter")?
+        at = next
+        if wire == 2 && field == 1 {
+            let kind = pb_utf8(value)?
+            if kind != "" && kind != "moby" && kind != "docker" { req.exporter_type = kind }
+        } else if wire == 2 && field == 2 {
+            let (key, attr) = pb_parse_map_entry(value)?
+            apply_exporter_attr(key, attr, mut req)
+        }
+    }
+}
+
+fn parse_output_spec(spec: str) -> (str, str) fails { runtime.Invalid } {
+    if spec == "" { fail runtime.Invalid { why: "empty build output specification" } }
+    let kind = ""
+    let dest = ""
+    for item in spec.split(",") {
+        let token = item.trim()
+        if token == "" { continue }
+        let pair = token.split_once("=") ?? continue
+        if pair.before == "type" { kind = pair.after.trim().clone() }
+        else if pair.before == "dest" || pair.before == "output" { dest = pair.after.trim().clone() }
+    }
+    if kind == "" { fail runtime.Invalid { why: "build output requires type=TYPE: $spec" } }
+    if kind == "oci" || kind == "tar" || kind == "local" {
+        if dest == "" { fail runtime.Invalid { why: "$kind build output requires dest=PATH: $spec" } }
+    } else if kind == "registry" || kind == "image" {
+        // registry/image exporters push tagged images; dest is not required
+    } else {
+        fail runtime.Invalid { why: "unsupported build output type: $kind" }
+    }
+    (kind, dest)
+}
+
+fn apply_frontend_attr(key: str, value: str, mut req: SolveRequest) {
+    if key == "context" { req.context_url = value.clone(); return }
+    if key == "filename" { req.filename = value.clone(); return }
+    if key == "vcs:localdir:context" { req.context_dir = value.clone(); return }
+    if key == "vcs:localdir:dockerfile" { req.dockerfile_dir = value.clone(); return }
+    if key == "target" { req.target = value.clone(); return }
+    if key == "platform" { req.platform = value.clone(); return }
+    if key == "no-cache" || key == "pull" {
+        if value == "" || value == "true" || value == "1" {
+            if key == "no-cache" { req.nocache = true } else { req.pull = true }
+        }
+        return
+    }
+    if key.starts_with("build-arg:") {
+        let name = std.text.strip_prefix(key, "build-arg:") ?? return
+        add_unique(mut req.build_args, "$name=$value")
+        return
+    }
+    if key.starts_with("label:") {
+        let name = std.text.strip_prefix(key, "label:") ?? return
+        if value == "" { add_unique(mut req.labels, name) }
+        else { add_unique(mut req.labels, "$name=$value") }
+    }
+}
+
+fn parse_solve_request(data: [u8]) -> SolveRequest fails { runtime.Invalid } {
+    if data.len() < 5 { fail runtime.Invalid { why: "missing BuildKit gRPC envelope" } }
+    if data[0] != 0 { fail runtime.Invalid { why: "compressed BuildKit requests are not supported" } }
+    let size = (data[1].to_u64() << 24) | (data[2].to_u64() << 16) | (data[3].to_u64() << 8) | data[4].to_u64()
+    if size > BK_MAX_PACKET { fail runtime.Invalid { why: "BuildKit Solve exceeds size limit" } }
+    if size > data.len() - 5 { fail runtime.Invalid { why: "truncated BuildKit Solve request" } }
+    if size != data.len() - 5 { fail runtime.Invalid { why: "trailing data after BuildKit Solve request" } }
+    let payload = data[5..5 + size]
+    let req = SolveRequest {}
+    let at: u64 = 0
+    while at < payload.len() {
+        let (field, wire, value, next) = pb_next_field(payload, at, "Solve field")?
+        at = next
+        if wire == 2 {
+            if field == 3 {
+                let legacy = pb_utf8(value)?
+                if legacy != "" && legacy != "moby" && legacy != "docker" && req.exporter_type == "" {
+                    req.exporter_type = legacy.clone()
+                }
+            } else if field == 4 {
+                let (key, attr) = pb_parse_map_entry(value)?
+                apply_exporter_attr(key, attr, mut req)
+            } else if field == 5 {
+                req.session = pb_utf8(value)?
+            } else if field == 6 {
+                req.frontend = pb_utf8(value)?
+            } else if field == 7 {
+                let (key, attr) = pb_parse_map_entry(value)?
+                req.has_attrs = true
+                apply_frontend_attr(key, attr, mut req)
+            } else if field == 13 {
+                parse_exporter(value, mut req)?
+            }
+        }
+    }
+    req
+}
+
+fn resolve_path(cwd: str, raw: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if raw.starts_with("/") { return std.sys.Fs.resolve(raw)? }
+    if cwd != "" { return std.sys.Fs.resolve("$cwd/$raw")? }
+    std.sys.Fs.resolve(raw)?
+}
+
+fn resolve_vcs_localdir(cwd: str, raw: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if raw.starts_with("/") { return std.sys.Fs.resolve(raw)? }
+    if cwd == "" { return std.sys.Fs.resolve(raw)? }
+    let direct = std.sys.Fs.resolve("$cwd/$raw")?
+    if std.sys.Fs.exists(direct)? { return direct }
+    let at = std.sys.Fs.resolve(cwd)?
+    loop {
+        if std.sys.Fs.exists("$at/.git")? {
+            let candidate = std.sys.Fs.resolve("$at/$raw")?
+            if std.sys.Fs.exists(candidate)? { return candidate }
+        }
+        let parent = std.path.parent(at) ?? ""
+        if parent == "" || parent == at { break }
+        at = parent
+    }
+    if std.sys.Fs.exists(raw)? { return std.sys.Fs.resolve(raw)? }
+    direct
+}
+
+fn normalize_tag(value: str) -> str fails { oci.Invalid } {
+    if value == "" { return "" }
+    bpack.image_name(value)?
+}
+
+fn bk_context_file(root: str, name: str) -> str
+    needs { std.sys.Fs } fails { runtime.Invalid, std.sys.IoError }
+{
+    let rel = bk_safe_rel(name) ?? fail runtime.Invalid { why: "invalid build context filename" }
+    check_parent_chain(root, rel, false)?
+    let path = "$root/$rel"
+    if !(std.sys.Fs.lstat(path)?.kind is .File) { fail runtime.Invalid { why: "expected a regular build file" } }
+    path
+}
+
+fn do_build(pid: i32, store: str, req: SolveRequest) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid, oci.Invalid, std.sys.IoError }
+{
+    let cli = parse_buildx_cli(pid)?
+    let cwd = read_cli_cwd(pid) ?? ""
+    // Local CLI paths are the fallback; an active BuildKit session can sync
+    // the context and Dockerfile directly over the reversed h2c connection.
+    let cleanup_base = ""
+    defer { if cleanup_base != "" { let _ = try std.sys.Fs.remove_tree(cleanup_base) } }
+    let export_temp_tag = ""
+    let export_root_dir = ""
+    defer { if export_root_dir != "" { let _ = try std.sys.Fs.remove_tree(export_root_dir) } }
+    defer { if export_temp_tag != "" {
+        let _ = try { bpack.remove_image(store, export_temp_tag)?; true } catch {
+            oci.Invalid { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+    } }
+    let remote_url = if cli.context.starts_with("http://") || cli.context.starts_with("https://") ||
+        cli.context.starts_with("git@") || cli.context.starts_with("git://") || cli.context.starts_with("ssh://") {
+        cli.context.clone()
+    } else if req.context_url != "" && !req.context_url.starts_with("http://buildkit-session/") {
+        req.context_url.clone()
+    } else { "" }
+    let local_context = if cli.context == "-" || remote_url != "" {
+        ""
+    } else if cli.context != "" {
+        resolve_path(cwd, cli.context)?
+    } else if req.context_dir != "" {
+        resolve_vcs_localdir(cwd, req.context_dir)?
+    } else {
+        fail runtime.Invalid { why: "build context is required" }
+    }
+    let local_exists = local_context != "" && (std.sys.Fs.exists(local_context)?)
+    let local_file = ""
+    let local_file_ok = true
+    if cli.file == "-" {
+        local_file_ok = false
+    } else if cli.file != "" {
+        let raw_file = cli.file
+        if raw_file.starts_with("/") {
+            local_file = std.sys.Fs.resolve(raw_file)?
+        } else if cwd != "" && (std.sys.Fs.exists("$cwd/$raw_file")?) {
+            local_file = std.sys.Fs.resolve("$cwd/$raw_file")?
+        } else if local_exists {
+            local_file = std.sys.Fs.resolve("$local_context/$raw_file")?
+        } else {
+            local_file_ok = false
+        }
+    } else if req.dockerfile_dir != "" && local_exists {
+        let dir = resolve_vcs_localdir(cwd, req.dockerfile_dir)?
+        let name = if req.filename == "" { "Dockerfile" } else { req.filename.clone() }
+        if name.starts_with("/") { local_file = std.sys.Fs.resolve(name)? }
+        else { local_file = std.sys.Fs.resolve(std.path.join(dir, name))? }
+    } else if req.filename != "" && local_exists {
+        local_file = std.sys.Fs.resolve(std.path.join(local_context, req.filename))?
+    } else if local_exists {
+        local_file = std.sys.Fs.resolve(std.path.join(local_context, "Dockerfile"))?
+    } else {
+        local_file_ok = false
+    }
+    let file = ""
+    let context = local_context.clone()
+    if remote_url != "" {
+        let base = try {
+            std.os.temp_dir(std.sys.temp_dir(), "husk-remote")?
+        } catch { std.os.Errno { code } => fail runtime.Invalid { why: "cannot create remote context workspace: errno $code" } }
+        let fetched = try {
+            buildkit_fetch_remote_context(remote_url, base)?
+        } catch {
+            runtime.Invalid { why } => {
+                let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+                fail runtime.Invalid { why: why.clone() }
+            },
+            std.sys.IoError { kind, path } => {
+                let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        context = fetched.clone()
+        cleanup_base = base.clone()
+        buildkit_trace("remote context synced")
+        let filename = if req.filename == "" { "Dockerfile" } else { req.filename.clone() }
+        if cli.file == "-" {
+            if req.session == "" { fail runtime.Invalid { why: "Dockerfile from stdin requires an active BuildKit session" } }
+            std.sys.Fs.make_dir_all("$base/dockerfile")?
+            let df_err = ""
+            let df_ok = try {
+                buildkit_session_sync(req.session, "dockerfile", "$base/dockerfile")?
+                true
+            } catch { runtime.Invalid { why } => { df_err = why.clone(); false } }
+            if !df_ok { fail runtime.Invalid { why: "cannot sync BuildKit dockerfile directory: $df_err" } }
+            file = bk_context_file("$base/dockerfile", filename)?
+        } else if std.sys.Fs.exists("$context/$filename")? {
+            file = bk_context_file(context, filename)?
+        } else if local_file != "" && (std.sys.Fs.exists(local_file)?) {
+            file = local_file.clone()
+        } else {
+            fail runtime.Invalid { why: "Dockerfile not found in remote context: $filename" }
+        }
+    }
+    if remote_url == "" && req.session != "" {
+        let base = try {
+            std.os.temp_dir(std.sys.temp_dir(), "husk-build")?
+        } catch { std.os.Errno { code } => fail runtime.Invalid { why: "cannot create BuildKit workspace: errno $code" } }
+        std.sys.Fs.make_dir_all("$base/context")?
+        let use_upload = req.context_url.starts_with("http://buildkit-session/")
+        let sync_err = ""
+        let sync_ok = try {
+            if use_upload {
+                let url_path = std.text.strip_prefix(req.context_url, "http://buildkit-session") ?? req.context_url.clone()
+                let tar_path = "$base/context.tar"
+                buildkit_session_upload(req.session, url_path, tar_path)?
+                if !extract_build_context_file("$base/context", tar_path) {
+                    fail runtime.Invalid { why: "cannot extract BuildKit context archive" }
+                }
+            } else {
+                buildkit_session_sync(req.session, "context", "$base/context")?
+            }
+            true
+        } catch {
+            runtime.Invalid { why } => { sync_err = why.clone(); false },
+        }
+        if sync_ok {
+            context = "$base/context"
+            cleanup_base = base.clone()
+            if use_upload {
+                buildkit_trace("upload context synced from session=${req.session}")
+            } else {
+                buildkit_trace("filesync context synced from session=${req.session}")
+            }
+            let filename = if req.filename == "" { "Dockerfile" } else { req.filename.clone() }
+            let df_external = cli.file == "-"
+            if cli.file != "" && cli.file != "-" && cli.file != req.filename {
+                let candidate = if cli.file.starts_with("/") {
+                    std.sys.Fs.resolve(cli.file) ?? ""
+                } else if cwd != "" {
+                    std.sys.Fs.resolve("$cwd/${cli.file}") ?? ""
+                } else { "" }
+                if candidate != "" && local_exists && !candidate.starts_with("${local_context}/") && candidate != local_context {
+                    df_external = true
+                }
+            }
+            if !df_external && std.sys.Fs.exists("$context/$filename")? {
+                file = bk_context_file(context, filename)?
+            } else {
+                std.sys.Fs.make_dir_all("$base/dockerfile")?
+                let df_err = ""
+                let df_ok = try {
+                    buildkit_session_sync(req.session, "dockerfile", "$base/dockerfile")?
+                    true
+                } catch {
+                    runtime.Invalid { why } => { df_err = why.clone(); false },
+                }
+                if !df_ok {
+                    let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+                    fail runtime.Invalid { why: "cannot sync BuildKit dockerfile directory: $df_err" }
+                }
+                file = bk_context_file("$base/dockerfile", filename)?
+                buildkit_trace("filesync dockerfile synced from session=${req.session}")
+            }
+        } else {
+            let _ = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+            if !sync_err.contains("session unavailable") || !local_exists || !local_file_ok {
+                fail runtime.Invalid { why: "cannot sync BuildKit context: $sync_err" }
+            }
+            buildkit_trace("filesync unavailable, using local CLI context: $sync_err")
+        }
+    }
+    if cleanup_base == "" {
+        if !local_exists { fail runtime.Invalid { why: "build context not found: $local_context" } }
+        context = local_context.clone()
+        if cli.file != "" && cli.file != "-" && local_file == "" {
+            let raw_file = cli.file
+            if raw_file.starts_with("/") {
+                file = std.sys.Fs.resolve(raw_file)?
+            } else if cwd != "" && (std.sys.Fs.exists("$cwd/$raw_file")?) {
+                file = std.sys.Fs.resolve("$cwd/$raw_file")?
+            } else {
+                file = std.sys.Fs.resolve("$context/$raw_file")?
+            }
+        } else if req.dockerfile_dir != "" && req.filename == "" {
+            let dir = resolve_vcs_localdir(cwd, req.dockerfile_dir)?
+            let name = if req.filename == "" { "Dockerfile" } else { req.filename.clone() }
+            if name.starts_with("/") { file = std.sys.Fs.resolve(name)? }
+            else { file = std.sys.Fs.resolve(std.path.join(dir, name))? }
+        } else if req.filename != "" {
+            file = std.sys.Fs.resolve(std.path.join(context, req.filename))?
+        } else {
+            file = std.sys.Fs.resolve(std.path.join(context, "Dockerfile"))?
+        }
+    }
+    if file != "" && !(std.sys.Fs.exists(file)?) {
+        fail runtime.Invalid { why: "Dockerfile not found: $file" }
+    }
+    let platform = if req.platform != "" { req.platform } else { cli.platform }
+    let arch = if platform == "" || platform == "linux/amd64" || platform == "amd64" {
+        "amd64"
+    } else if platform == "linux/arm64" || platform == "arm64" {
+        "arm64"
+    } else {
+        fail runtime.Invalid { why: "unsupported build platform: $platform" }
+    }
+    let raw_tags: Vec<str> = []
+    for tag in req.tags { add_unique(mut raw_tags, tag) }
+    if cli.tag != "" { add_unique(mut raw_tags, cli.tag) }
+    for tag in cli.extra_tags { add_unique(mut raw_tags, tag) }
+    let tags: Vec<str> = []
+    for tag in raw_tags { add_unique(mut tags, normalize_tag(tag)?) }
+    let primary = if tags.len() > 0 { tags[0].clone() } else { "" }
+    let build_args: Vec<str> = []
+    for item in cli.build_args { add_unique(mut build_args, item) }
+    for item in req.build_args { add_unique(mut build_args, item) }
+    let labels: Vec<str> = []
+    for item in cli.labels { add_unique(mut labels, item) }
+    for item in req.labels { add_unique(mut labels, item) }
+    let target = if req.target != "" { req.target } else { cli.target }
+    let authfile = std.sys.Env.var("REGISTRY_AUTH_FILE") ?? ""
+    let output_raw = req.output_dest.clone()
+    let output_kind = req.exporter_type.clone()
+    let mut_push = cli.push || req.push || output_kind == "registry"
+    if output_raw != "" && output_kind == "" { output_kind = "oci" }
+    if cli.output != "" {
+        let (cli_kind, cli_dest) = parse_output_spec(cli.output)?
+        if output_kind == "" { output_kind = cli_kind.clone() }
+        else if output_kind != cli_kind && req.exporter_type == "" { output_kind = cli_kind.clone() }
+        if output_raw == "" { output_raw = cli_dest.clone() }
+    }
+    if output_kind == "registry" { mut_push = true }
+    if mut_push && output_kind == "" && tags.len() == 0 {
+        fail runtime.Invalid { why: "docker build --push requires at least one tag" }
+    }
+    if output_kind != "" && output_kind != "oci" && output_kind != "local" && output_kind != "tar" &&
+        output_kind != "registry" && output_kind != "image" {
+        fail runtime.Invalid { why: "unsupported build exporter: $output_kind (supported: oci, local, tar, registry)" }
+    }
+    let needs_dest = output_kind == "oci" || output_kind == "local" || output_kind == "tar"
+    if needs_dest && output_raw == "" { fail runtime.Invalid { why: "$output_kind build output requires dest path" } }
+    let destination = if needs_dest {
+        if output_raw.starts_with("/") { std.sys.Fs.resolve(output_raw)? } else { resolve_path(cwd, output_raw)? }
+    } else { "" }
+    if (output_kind == "local" || output_kind == "tar") && (destination == context || destination.starts_with("${context}/")) {
+        fail runtime.Invalid { why: "build output destination must be outside the build context" }
+    }
+    let build_tag = if output_kind == "local" || output_kind == "tar" {
+        let generated = normalize_tag("husk-export:${std.perf.now_ns()}")?
+        export_temp_tag = generated.clone()
+        generated
+    } else { primary.clone() }
+    let build_destination = if output_kind == "oci" { destination.clone() } else { "" }
+    let job = bpack.Build {
+        store: store.clone(),
+        authfile: authfile.clone(),
+        context: context.clone(),
+        file: file.clone(),
+        tag: build_tag.clone(),
+        arch: arch.clone(),
+        target: target.clone(),
+        args: build_args.clone(),
+        labels: labels.clone(),
+        nocache: cli.nocache || req.nocache,
+        pull: cli.pull || req.pull,
+        destination: build_destination,
+    }
+    let receipt = bpack.build(move job)?
+    if output_kind == "local" || output_kind == "tar" {
+        let base = try {
+            std.os.temp_dir(std.sys.temp_dir(), "husk-export")?
+        } catch { std.os.Errno { code } => fail runtime.Invalid { why: "cannot create export workspace: errno $code" } }
+        std.sys.Fs.make_dir_all(base)?
+        export_root_dir = base.clone()
+        let rootfs = bpack.materialize_image(store, build_tag, authfile, base)?
+        let parent = std.path.parent(destination) ?? ""
+        if parent != "" { std.sys.Fs.make_dir_all(parent)? }
+        if output_kind == "local" {
+            if !copy_rootfs_to_dir(rootfs, destination) {
+                fail runtime.Invalid { why: "local exporter failed: $destination" }
+            }
+        } else if !export_rootfs_tar(rootfs, destination) {
+            fail runtime.Invalid { why: "tar exporter failed: $destination" }
+        }
+    } else if destination == "" {
+        for i in 1..tags.len() {
+            let _ = bpack.tag(store, primary, tags[i])?
+        }
+    }
+    if output_kind == "registry" || output_kind == "image" {
+        if tags.len() == 0 { fail runtime.Invalid { why: "registry exporter requires at least one tag" } }
+        for tag in tags {
+            let _ = bpack.push(store, primary, tag, authfile)?
+        }
+    }
+    if cli.iidfile != "" {
+        let iid_path = resolve_path(cwd, cli.iidfile)?
+        std.sys.write_text(iid_path, receipt.config)?
+    }
+    let response: Vec<u8> = []
+    pb_map_entry(mut response, 1, "containerimage.digest", receipt.manifest)
+    pb_map_entry(mut response, 1, "containerimage.config.digest", receipt.config)
+    if primary != "" {
+        pb_map_entry(mut response, 1, "image.name", primary)
+        pb_map_entry(mut response, 1, "image.id", receipt.config)
+    }
+    response
+}
+
+fn run_build(pid: i32, store: str, req: SolveRequest) -> BuildOutcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+{
+    let response = try { do_build(pid, store, req)? } catch {
+        runtime.Invalid { why } => return BuildOutcome { message: why },
+        oci.Invalid { why } => return BuildOutcome { message: why },
+        std.sys.IoError { kind, path } => return BuildOutcome { message: "$path: $kind" },
+    }
+    BuildOutcome { ok: true, response }
+}
+
+fn pb_write_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    loop {
+        let byte = (v & 0x7f).to_u8()
+        v >>= 7
+        if v == 0 {
+            out.push_byte(byte)
+            return
+        }
+        out.push_byte(byte | 0x80)
+    }
+}
+
+fn pb_write_bytes(mut out: Vec<u8>, field: u64, value: [u8]) {
+    pb_write_varint(mut out, (field << 3) | 2)
+    pb_write_varint(mut out, value.len())
+    out.push_bytes(value)
+}
+
+fn pb_write_str(mut out: Vec<u8>, field: u64, value: str) {
+    pb_write_bytes(mut out, field, value)
+}
+
+fn pb_map_entry(mut out: Vec<u8>, field: u64, key: str, value: str) {
+    let entry: Vec<u8> = []
+    pb_write_str(mut entry, 1, key)
+    pb_write_str(mut entry, 2, value)
+    pb_write_bytes(mut out, field, entry.view_of())
+}
+
+fn grpc_ok(mut sock: http.H2Socket, stream: u32, payload: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sent = try { sock.send_grpc_ok(stream, payload)? } catch { http.H2Error { .. } => false }
+    if !sent {
+        let headers: Vec<http.H2Field> = [
+            http.H2Field.new(":status", "200"),
+            http.H2Field.new("content-type", "application/grpc"),
+        ]
+        let ok = try {
+            sock.send_headers(stream, headers, false)?
+            true
+        } catch { http.H2Error { .. } => false }
+        if ok {
+            let env: Vec<u8> = [0, 0, 0, 0, 0]
+            let _ = try { sock.send_data(stream, env.view_of(), false)?; true } catch { http.H2Error { .. } => false }
+            let _ = try { sock.send_trailers(stream, [http.H2Field.new("grpc-status", "0")])?; true } catch { http.H2Error { .. } => false }
+        }
+    }
+    let _ = try { sock.flush(deadline)?; true } catch { err => { let _ = err; false } }
+}
+
+fn pb_write_timestamp(mut out: Vec<u8>, field: u64, ns: i64) {
+    let ts: Vec<u8> = []
+    let total = if ns > 0 { ns.to_u64() } else { 0u64 }
+    pb_write_varint(mut ts, (1 << 3) | 0)
+    pb_write_varint(mut ts, total / 1_000_000_000)
+    let nanos = total % 1_000_000_000
+    if nanos > 0 {
+        pb_write_varint(mut ts, (2 << 3) | 0)
+        pb_write_varint(mut ts, nanos)
+    }
+    pb_write_bytes(mut out, field, ts.view_of())
+}
+
+fn grpc_send_progress(mut sock: http.H2Socket, stream: u32, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc"),
+    ]
+    let headers_ok = try { sock.send_headers(stream, headers, false)?; true } catch { err => { let _ = err; false } }
+    if !headers_ok { return }
+    let now = std.time.wall_ns()
+    let digest = "husk-build"
+    let started: Vec<u8> = []
+    pb_write_str(mut started, 1, digest)
+    pb_write_str(mut started, 3, "husk build")
+    pb_write_timestamp(mut started, 5, now)
+    let started_msg: Vec<u8> = []
+    pb_write_bytes(mut started_msg, 1, started.view_of())
+    let completed: Vec<u8> = []
+    pb_write_str(mut completed, 1, digest)
+    pb_write_str(mut completed, 3, "husk build")
+    pb_write_timestamp(mut completed, 5, now)
+    pb_write_timestamp(mut completed, 6, now)
+    let completed_msg: Vec<u8> = []
+    pb_write_bytes(mut completed_msg, 1, completed.view_of())
+    let env1: Vec<u8> = []
+    env1.push_byte(0)
+    env1.push_byte(((started_msg.len() >> 24) & 255).to_u8())
+    env1.push_byte(((started_msg.len() >> 16) & 255).to_u8())
+    env1.push_byte(((started_msg.len() >> 8) & 255).to_u8())
+    env1.push_byte((started_msg.len() & 255).to_u8())
+    env1.push_bytes(started_msg.view_of())
+    let env2: Vec<u8> = []
+    env2.push_byte(0)
+    env2.push_byte(((completed_msg.len() >> 24) & 255).to_u8())
+    env2.push_byte(((completed_msg.len() >> 16) & 255).to_u8())
+    env2.push_byte(((completed_msg.len() >> 8) & 255).to_u8())
+    env2.push_byte((completed_msg.len() & 255).to_u8())
+    env2.push_bytes(completed_msg.view_of())
+    let _ = try {
+        sock.send_data(stream, env1.view_of(), false)?
+        sock.send_data(stream, env2.view_of(), false)?
+        sock.send_trailers(stream, [http.H2Field.new("grpc-status", "0")])?
+        sock.flush(deadline)?
+        true
+    } catch { err => { let _ = err; false } }
+}
+
+fn grpc_message(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 32 && c < 127 {
+            if c == '%' { out.push("%25") } else { out.push_byte(c) }
+        } else {
+            out.push("?")
+        }
+    }
+    out
+}
+
+fn grpc_error(mut sock: http.H2Socket, stream: u32, message: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let clean = message.trim()
+    let brief = if clean.len() > 400 { clean[0..400].clone() } else { clean.clone() }
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-status", "13"),
+        http.H2Field.new("grpc-message", grpc_message(brief)),
+    ]
+    let _ = try { sock.send_headers(stream, headers, true)?; true } catch { http.H2Error { .. } => false }
+    let _ = try { sock.flush(deadline)?; true } catch { err => { let _ = err; false } }
+}
+
+fn buildkit_trace(text: str) needs { std.sys.Env, std.sys.Stdio } {
+    if (std.sys.Env.var("HUSK_BUILDKIT_TRACE") ?? "") != "" {
+        std.sys.Stdio.eprintln("buildkit-trace: $text")
+    }
+}
+
+fn handle_solve(mut sock: http.H2Socket, stream: u32, body: [u8], pid: i32, store: str, session_scope: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+{
+    let req = try { parse_solve_request(body)? } catch {
+        runtime.Invalid { why } => {
+            grpc_error(mut sock, stream, "buildctl: $why", http.read_deadline(std.sys.Clock.now(), 5000))
+            return
+        },
+    }
+    let is_build = req.frontend != "" || req.has_attrs || req.tags.len() > 0 ||
+        req.exporter_type != "" || req.build_args.len() > 0 || req.labels.len() > 0
+    if !is_build {
+        buildkit_trace("probe")
+        grpc_ok(mut sock, stream, b"", http.read_deadline(std.sys.Clock.now(), 5000))
+        return
+    }
+    buildkit_trace("solve frontend=${req.frontend} out=${req.exporter_type} push=${req.push}")
+    if req.session != "" { req.session = bk_scoped_session(session_scope, req.session) }
+    if req.frontend != "" && req.frontend != "moby" && req.frontend != "dockerfile.v0" {
+        grpc_error(mut sock, stream, "buildctl: unsupported BuildKit frontend: ${req.frontend}", http.read_deadline(std.sys.Clock.now(), 5000))
+        return
+    }
+    let outcome = run_build(pid, store, req)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5000)
+    if outcome.ok {
+        grpc_ok(mut sock, stream, outcome.response.view_of(), deadline)
+    } else {
+        grpc_error(mut sock, stream, "buildctl: ${outcome.message}", deadline)
+    }
+}
+
+pub fn buildkit_handle_grpc(fd: i32, store: str, session_scope: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+{
+    let pid = peer_pid(fd)
+    if !sock_write(fd, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") { return }
+    let h2fd = std.os.from_raw(fd)
+    let sock = try { http.H2Socket.accept(move h2fd, http.H2Config.streaming())? } catch {
+        err => { let _ = err; return },
+    }
+    let paths: Map<u64, str> = Map.new()
+    let solves: Map<u64, Vec<u8>> = Map.new()
+    let buffered: u64 = 0
+    loop {
+        let deadline = http.read_deadline(std.sys.Clock.now(), 100)
+        let poll = try { sock.poll_stream(deadline)? } catch {
+            http.H2Error { .. } => break,
+            err => { let _ = err; break },
+        }
+        match poll {
+            http.H2Poll.Event(event) => {
+                match move event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        let path = try { http.h2_text(headers, ":path")? } catch {
+                            std.NotFound { .. } => { std.sys.Stdio.eprintln("buildkit: request missing :path"); "" },
+                            std.Malformed { .. } => { std.sys.Stdio.eprintln("buildkit: invalid :path header"); "" },
+                        }
+                        if end_stream {
+                            if path.ends_with("Control/Solve") {
+                                handle_solve(mut sock, stream, b"", pid, store, session_scope)
+                            } else if path.ends_with("Control/Status") {
+                                grpc_send_progress(mut sock, stream, http.read_deadline(std.sys.Clock.now(), 5000))
+                            } else {
+                                grpc_ok(mut sock, stream, b"", http.read_deadline(std.sys.Clock.now(), 5000))
+                            }
+                        } else {
+                            if paths.len() >= 128 { break }
+                            paths.insert(stream.to_u64(), path.clone())
+                        }
+                    },
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        let id = stream.to_u64()
+                        let path = paths.get(id) ?? ""
+                        if end_stream { let _ = paths.remove(id) }
+                        if bytes.len() > 0 { sock.release_stream_capacity(stream, bytes.len()) ?? break }
+                        if path.ends_with("Control/Solve") {
+                            let solve_body = solves.remove(id) ?? []
+                            buffered -= solve_body.len()
+                            if bytes.len() > BK_MAX_PACKET + 5 - buffered - solve_body.len() {
+                                let _ = paths.remove(id)
+                                grpc_error(mut sock, stream, "BuildKit Solve exceeds buffer limit", http.read_deadline(std.sys.Clock.now(), 5000))
+                                continue
+                            }
+                            solve_body.push_bytes(bytes)
+                            if end_stream {
+                                handle_solve(mut sock, stream, solve_body.view_of(), pid, store, session_scope)
+                            } else {
+                                buffered += solve_body.len()
+                                solves.insert(id, move solve_body)
+                            }
+                        } else if end_stream {
+                            if path.ends_with("Control/Status") {
+                                grpc_send_progress(mut sock, stream, http.read_deadline(std.sys.Clock.now(), 5000))
+                            } else {
+                                grpc_ok(mut sock, stream, b"", http.read_deadline(std.sys.Clock.now(), 5000))
+                            }
+                        }
+                    },
+                    http.H2StreamEvent.Trailers { stream, .. } | http.H2StreamEvent.Reset { stream, .. } => {
+                        let _ = paths.remove(stream.to_u64())
+                        if solves.remove(stream.to_u64()) is .Some(body) { buffered -= body.len() }
+                    },
+                    http.H2StreamEvent.Informational { .. } => (),
+                    http.H2StreamEvent.GoAway { .. } => break,
+                }
+            },
+            http.H2Poll.Timeout => (),
+            http.H2Poll.Progress => (),
+            http.H2Poll.Eof => break,
+        }
+    }
+    sock.close()
+}
+

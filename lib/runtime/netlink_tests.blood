@@ -1,0 +1,17 @@
+namespace runtime
+
+test "IPv6 literal parser accepts compressed and embedded forms" {
+    let lo_bytes = ipv6_bytes("::1") ?? fail Invalid { why: "loopback" }
+    assert lo_bytes[15] == 1 && lo_bytes[0] == 0
+    let full = ipv6_bytes("fd00:10:88:0:0:0:0:2") ?? fail Invalid { why: "full" }
+    let short = ipv6_bytes("fd00:10:88::2") ?? fail Invalid { why: "short" }
+    let expected: [u8; 16] = [0xfd, 0x00, 0x00, 0x10, 0x00, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    for i in 0..16 { assert full[i] == expected[i] && short[i] == expected[i] }
+    let mapped = ipv6_bytes("::ffff:10.0.0.1") ?? fail Invalid { why: "mapped" }
+    assert mapped[10] == 0xff && mapped[11] == 0xff && mapped[12] == 10 && mapped[15] == 1
+    assert ipv6_bytes("fd00::1::2") is .None
+    assert ipv6_bytes("fd00:::1") is .None
+    assert ipv6_bytes("1:2:3:4:5:6:7") is .None
+    assert ipv6_bytes("fd00::gggg") is .None
+    assert ipv6_bytes("fd00::1%eth0") is .None
+}

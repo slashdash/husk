@@ -1,0 +1,53 @@
+namespace husk
+
+test "tail reads stop at the snapshot and reset on replacement or truncation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "husk-tail")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let path = "$home/output.log"
+        let cursor = TailCursor {}
+        let bytes = std.bytes.Bytes.new()
+        write_atomic(path, "first")?
+        let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move file)
+        let end = tail_limit(file, path, mut cursor)?
+        let writer = runtime.open_output_append(path)?
+        defer std.os.close_quiet(move writer)
+        std.os.write_all(writer, b"more")?
+        assert tail_read(file, mut cursor, end, mut bytes)?
+        assert std.text.from_utf8_slice(bytes.view_of())? == "first"
+        assert !tail_read(file, mut cursor, end, mut bytes)?
+        let next = tail_limit(file, path, mut cursor)?
+        assert tail_read(file, mut cursor, next, mut bytes)?
+        assert std.text.from_utf8_slice(bytes.view_of())? == "more"
+        std.os.ftruncate(mut writer, 5)?
+        assert tail_limit(file, path, mut cursor)? == 5 && cursor.offset == 0
+        assert tail_read(file, mut cursor, end, mut bytes)?
+        std.sys.Fs.rename(path, "$path.1")?
+        write_atomic(path, "other")?
+        let replacement = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move replacement)
+        assert tail_limit(replacement, path, mut cursor)? == 5 && cursor.offset == 0
+        assert tail_read(replacement, mut cursor, end, mut bytes)?
+        assert std.text.from_utf8_slice(bytes.view_of())? == "other"
+    }
+}
+
+test "output streams refuse aliases and preserve their targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Clock.Live } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "husk-output")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let path = "$home/file"
+        write_atomic(path, "original")?
+        std.sys.Fs.symlink(path, events_file(home))?
+        emit_event(home, Event { kind: "volume" })
+        assert std.sys.Fs.read_text(path)? == "original"
+        std.os.link(path, "$home/alias")?
+        let blocked = try {
+            let fd = runtime.open_output_append(path)?
+            std.os.close_quiet(move fd)
+            false
+        } catch { std.os.Errno { .. } => true }
+        assert blocked
+    }
+}

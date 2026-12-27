@@ -1,0 +1,155 @@
+namespace runtime
+
+pub const SOCK_CLOEXEC: i32 = 0x80000;
+
+/// Linux x86-64 ABI used by the container launcher. The runtime forks a single
+/// stage process for namespace setup, then the PID 1 child enters the rootfs.
+@repr(C)
+struct Argv { ptrs: [u64; 1024] }
+
+@derive(Copy)
+@repr(C)
+struct Ifreq { name: [u8; 16], flags: u16, other: [u8; 22] }
+
+@repr(C)
+struct SigSet { words: [u64; 16] }
+
+@derive(Copy)
+@repr(C)
+struct NlAddr { family: u16, pad: u16, pid: u32, groups: u32 }
+
+@derive(Copy)
+@repr(C)
+struct CapHeader { version: u32, pid: i32 }
+
+@derive(Copy)
+@repr(C)
+struct CapData { effective: u32, permitted: u32, inheritable: u32 }
+
+@derive(Copy)
+@repr(C)
+struct CapDataPair { first: CapData, second: CapData }
+
+@derive(Copy)
+@repr(C)
+struct SockFprog { len: u16, filter: u64 }
+
+@repr(C)
+struct SockAddrUn { family: u16, path: [u8; 108] }
+
+@derive(Copy)
+@repr(C)
+struct SockAddrIn4 { family: u16, port: u16, addr: [u8; 4], zero: [u8; 8] }
+
+@derive(Copy)
+@repr(C)
+struct IntOption { value: i32 }
+
+@derive(Copy)
+@repr(C)
+struct SockAddrIn6 { family: u16, port: u16, flowinfo: u32, addr: [u8; 16], scope: u32 }
+
+@derive(Copy)
+@repr(C)
+struct PollFd { fd: i32, events: i16, revents: i16 }
+
+@derive(Copy)
+@repr(C)
+pub struct MsgHdr {
+    name: u64 = 0,
+    namelen: u32 = 0,
+    pad0: u32 = 0,
+    iov: u64 = 0,
+    iovlen: u64 = 0,
+    control: u64 = 0,
+    controllen: u64 = 0,
+    flags: i32 = 0,
+    pad1: i32 = 0,
+}
+
+@derive(Copy)
+@repr(C)
+struct Termios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    line: u8,
+    cc: [u8; 32],
+    ispeed: u32,
+    ospeed: u32,
+}
+
+pub extern service Linux {
+    fn pair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "socketpair";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn wait(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn exec(path: std.ffi.CStr, mut argv: Argv) -> i32 fails { std.os.Errno } = "execvp";
+    fn quit(code: i32) = "_exit";
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare";
+    fn mount(src: std.ffi.CStr, dest: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: std.ffi.CStr) -> i32 fails { std.os.Errno } = "mount";
+    fn pivot(nr: i64, ...root: std.ffi.CStr, old: std.ffi.CStr) -> i64 fails { std.os.Errno } = "syscall";
+    fn syscall2(nr: i64, a: u64, b: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn syscall4(nr: i64, a: u64, b: u64, c: u64, d: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn detach(dir: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "umount2";
+    fn chdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chdir";
+    fn clearenv() -> i32 fails { std.os.Errno } = "clearenv";
+    fn setenv(key: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 fails { std.os.Errno } = "setenv";
+    fn uid() -> u32 = "getuid";
+    fn gid() -> u32 = "getgid";
+    fn setgid(gid: u32) -> i32 fails { std.os.Errno } = "setgid";
+    fn setuid(uid: u32) -> i32 fails { std.os.Errno } = "setuid";
+    fn setgroups(size: u64, list: Option<std.ffi.Ptr<u32>>) -> i32 fails { std.os.Errno } = "setgroups";
+    fn hostname(value: std.ffi.CStr, len: u64) -> i32 fails { std.os.Errno } = "sethostname";
+    fn prctl(op: i32, ...v: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl";
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn ioctl(fd: i32, op: u64, ...mut req: Ifreq) -> i32 fails { std.os.Errno } = "ioctl";
+    fn close(fd: i32) -> i32 = "close";
+    fn chmod_path(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn chown_path(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown";
+    fn symlink(value: std.ffi.CStr, name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink";
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid";
+    fn dup2(fd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn sigprocmask(how: i32, mut set: SigSet, mut old: SigSet) -> i32 fails { std.os.Errno } = "sigprocmask";
+    fn signalfd(fd: i32, mut mask: SigSet, flags: i32) -> i32 fails { std.os.Errno } = "signalfd";
+    fn setns(fd: i32, nstype: i32) -> i32 fails { std.os.Errno } = "setns";
+    fn chroot(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "chroot";
+    fn fchdir(fd: i32) -> i32 fails { std.os.Errno } = "fchdir";
+    fn bind(fd: i32, addr: NlAddr, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn sendto(fd: i32, buf: [u8], flags: i32, addr: NlAddr, len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: NlAddr, mut len: u32) -> i64 fails { std.os.Errno } = "recvfrom";
+    fn if_nametoindex(name: std.ffi.CStr) -> u32 = "if_nametoindex";
+    fn capset(header: CapHeader, data: CapDataPair) -> i32 fails { std.os.Errno } = "capset";
+    fn pid() -> i32 = "getpid";
+    fn seccomp_prctl(op: i32, mode: u64, prog: SockFprog) -> i32 fails { std.os.Errno } = "prctl";
+    fn malloc(size: u64) -> u64 = "malloc";
+    fn free(ptr: u64) = "free";
+    fn memcpy(dest: u64, src: [u8]) -> u64 = "memcpy";
+    fn memcpy_raw(@ptr mut dest: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    fn bind_un(fd: i32, addr: SockAddrUn, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn connect_un(fd: i32, addr: SockAddrUn, len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn accept(fd: i32, mut addr: SockAddrUn, mut len: u32) -> i32 fails { std.os.Errno } = "accept";
+    fn accept4(fd: i32, mut addr: SockAddrUn, mut len: u32, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    fn close_range(first: u32, last: u32, flags: u32) -> i32 fails { std.os.Errno } = "close_range";
+    fn ioctl_raw(fd: i32, op: u64, mut value: std.os.SockValue) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ioctl_arg(fd: i32, op: u64, arg: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    fn poll(@ptr mut fds: [PollFd], nfds: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn tcgetattr(fd: i32, mut termios: Termios) -> i32 fails { std.os.Errno } = "tcgetattr";
+    fn tcsetattr(fd: i32, actions: i32, mut termios: Termios) -> i32 fails { std.os.Errno } = "tcsetattr";
+    fn cfmakeraw(mut termios: Termios) = "cfmakeraw";
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn bind_in(fd: i32, addr: SockAddrIn4, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn sendto_in(fd: i32, buf: [u8], flags: i32, addr: SockAddrIn4, len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    fn recvfrom_in(fd: i32, mut buf: [u8], flags: i32, mut addr: SockAddrIn4, mut len: u32) -> i64 fails { std.os.Errno } = "recvfrom";
+    fn bind_in6(fd: i32, addr: SockAddrIn6, len: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn sendto_in6(fd: i32, buf: [u8], flags: i32, addr: SockAddrIn6, len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    fn recvfrom_in6(fd: i32, mut buf: [u8], flags: i32, mut addr: SockAddrIn6, mut len: u32) -> i64 fails { std.os.Errno } = "recvfrom";
+    fn setsockopt_i32(fd: i32, level: i32, opt: i32, value: IntOption, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+}

@@ -1,0 +1,153 @@
+namespace husk
+
+fn test_grpc_frame(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(0)
+    out.push_byte(((payload.len() >> 24) & 255).to_u8())
+    out.push_byte(((payload.len() >> 16) & 255).to_u8())
+    out.push_byte(((payload.len() >> 8) & 255).to_u8())
+    out.push_byte((payload.len() & 255).to_u8())
+    out.push_bytes(payload)
+    out
+}
+
+test "buildkit solve parser ignores probe and decodes real request attrs" {
+    let probe: Vec<u8> = []
+    pb_write_str(mut probe, 1, "probe-ref")
+    pb_write_str(mut probe, 5, "session-uuid")
+    let frame = test_grpc_frame(probe.view_of())
+    let req = parse_solve_request(frame.view_of())?
+    assert req.frontend == ""
+    assert req.tags.len() == 0
+
+    let payload: Vec<u8> = []
+    pb_write_str(mut payload, 1, "ref")
+    pb_write_str(mut payload, 3, "moby")
+    pb_map_entry(mut payload, 4, "name", "app:one,app:two")
+    pb_write_str(mut payload, 5, "session")
+    pb_write_str(mut payload, 6, "moby")
+    pb_map_entry(mut payload, 7, "filename", "Dockerfile.alt")
+    pb_map_entry(mut payload, 7, "vcs:localdir:context", "ctx")
+    pb_map_entry(mut payload, 7, "vcs:localdir:dockerfile", "ctx")
+    pb_map_entry(mut payload, 7, "target", "final")
+    pb_map_entry(mut payload, 7, "platform", "linux/arm64")
+    pb_map_entry(mut payload, 7, "build-arg:X", "1")
+    pb_map_entry(mut payload, 7, "label:foo", "bar")
+    pb_map_entry(mut payload, 7, "no-cache", "true")
+    pb_map_entry(mut payload, 7, "context", "http://buildkit-session/upload1")
+    let exporter: Vec<u8> = []
+    pb_write_str(mut exporter, 1, "moby")
+    pb_map_entry(mut exporter, 2, "name", "app:three")
+    pb_write_bytes(mut payload, 13, exporter.view_of())
+    let oci_exporter: Vec<u8> = []
+    pb_write_str(mut oci_exporter, 1, "oci")
+    pb_map_entry(mut oci_exporter, 2, "dest", "/tmp/out.tar")
+    pb_write_bytes(mut payload, 13, oci_exporter.view_of())
+    let real = test_grpc_frame(payload.view_of())
+    let got = parse_solve_request(real.view_of())?
+    assert got.frontend == "moby"
+    assert got.session == "session"
+    assert got.filename == "Dockerfile.alt"
+    assert got.context_dir == "ctx"
+    assert got.dockerfile_dir == "ctx"
+    assert got.target == "final"
+    assert got.platform == "linux/arm64"
+    assert got.nocache
+    assert got.context_url == "http://buildkit-session/upload1"
+    assert got.exporter_type == "oci" && got.output_dest == "/tmp/out.tar"
+    assert got.tags.len() == 3
+    assert got.tags[0] == "app:one" && got.tags[1] == "app:two" && got.tags[2] == "app:three"
+    assert got.build_args.len() == 1 && got.build_args[0] == "X=1"
+    assert got.labels.len() == 1 && got.labels[0] == "foo=bar"
+    assert got.exporter_type == "oci" && got.output_dest == "/tmp/out.tar"
+    let (okind, odest) = parse_output_spec("type=oci,dest=/tmp/x.tar")?
+    assert okind == "oci" && odest == "/tmp/x.tar"
+    let (lkind, ldest) = parse_output_spec("type=local,dest=/tmp/x")?
+    assert lkind == "local" && ldest == "/tmp/x"
+    let (tkind, tdest) = parse_output_spec("type=tar,dest=/tmp/x.tar")?
+    assert tkind == "tar" && tdest == "/tmp/x.tar"
+    let (pkind, pdest) = parse_output_spec("type=registry")?
+    assert pkind == "registry" && pdest == ""
+    assert (try parse_output_spec("type=bogus,dest=/tmp/x")) is .Err
+}
+
+test "buildkit solve parser decodes legacy exporters, local output, and push flags" {
+    let payload: Vec<u8> = []
+    pb_write_str(mut payload, 1, "ref")
+    pb_write_str(mut payload, 3, "local")
+    pb_write_str(mut payload, 5, "session")
+    pb_map_entry(mut payload, 7, "filename", "Dockerfile")
+    pb_map_entry(mut payload, 7, "vcs:localdir:context", "ctx")
+    let local_exporter: Vec<u8> = []
+    pb_write_str(mut local_exporter, 1, "local")
+    pb_map_entry(mut local_exporter, 2, "dest", "/tmp/outdir")
+    pb_write_bytes(mut payload, 13, local_exporter.view_of())
+    let req = parse_solve_request(test_grpc_frame(payload.view_of()).view_of())?
+    assert req.frontend == ""
+    assert req.exporter_type == "local" && req.output_dest == "/tmp/outdir"
+    assert req.context_dir == "ctx" && req.filename == "Dockerfile"
+    assert !req.push
+
+    let push_payload: Vec<u8> = []
+    pb_write_str(mut push_payload, 1, "ref2")
+    pb_write_str(mut push_payload, 3, "moby")
+    pb_write_str(mut push_payload, 5, "session2")
+    pb_map_entry(mut push_payload, 4, "name", "registry.example/app:v1")
+    pb_map_entry(mut push_payload, 4, "push", "true")
+    pb_write_str(mut push_payload, 6, "dockerfile.v0")
+    let push_exporter: Vec<u8> = []
+    pb_write_str(mut push_exporter, 1, "moby")
+    pb_map_entry(mut push_exporter, 2, "push", "true")
+    pb_write_bytes(mut push_payload, 13, push_exporter.view_of())
+    let pushed = parse_solve_request(test_grpc_frame(push_payload.view_of()).view_of())?
+    assert pushed.frontend == "dockerfile.v0"
+    assert pushed.push
+    assert pushed.tags.len() == 1 && pushed.tags[0] == "registry.example/app:v1"
+}
+
+test "buildkit solve parser rejects malformed envelopes" {
+    let truncated: Vec<u8> = [0, 0, 0, 0, 10, 1, 2]
+    assert (try parse_solve_request(truncated.view_of())) is .Err
+    let compressed: Vec<u8> = [1, 0, 0, 0, 0]
+    assert (try parse_solve_request(compressed.view_of())) is .Err
+    assert (try parse_solve_request([0, 0, 0, 0, 0, 1])) is .Err
+    assert grpc_message("50% ok") == "50%25 ok"
+}
+
+test "buildkit sessions isolate daemon instances and limit packet lengths" {
+    let a = buildkit_session_socket_path(bk_scoped_session("one", "same"))
+    let b = buildkit_session_socket_path(bk_scoped_session("two", "same"))
+    assert a != b && a.len() <= 107
+    assert a == buildkit_session_socket_path(bk_scoped_session("one", "same"))
+    assert bk_packet_length([0, 1, 0, 0, 0])? == BK_MAX_PACKET
+    assert (try bk_packet_length([0, 1, 0, 0, 1])) is .Err
+    assert (try bk_packet_length([1, 0, 0, 0, 1])) is .Err
+    assert bk_unix_mode(0x00d001ed) == 493
+    assert bk_safe_rel("./sub/./file") == .Some("sub/file")
+    assert bk_safe_rel("a/../b") is .None
+    assert bk_safe_rel("file\x00name") is .None
+}
+
+test "git contexts follow the supported transport and ref policy" {
+    bk_git_source("https://example.invalid/repo.git", "release/v1")?
+    bk_git_source("git@example.invalid:repo.git", "")?
+    assert (try bk_git_source("file:///repo.git", "main")) is .Err
+    assert (try bk_git_source("git://example.invalid/repo.git", "-option")) is .Err
+    assert (try bk_git_source("ssh://example.invalid/repo.git", "two\nlines")) is .Err
+}
+
+test "buildkit control listener refuses duplicate binding and verifies a local peer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, runtime.Linux } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "bk-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "$root/control.sock"
+        let listener = bk_bind_control(path)?
+        defer { let _ = runtime.Linux.close(listener) }
+        assert (std.sys.Fs.lstat(path)?.mode & 511) == 384
+        assert (try bk_bind_control(path)) is .Err
+        let client = bk_connect_control(path)
+        assert client >= 0
+        let _ = runtime.Linux.close(client)
+        assert !bk_control_peer(-1)
+    }
+}

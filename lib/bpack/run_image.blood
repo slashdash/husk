@@ -1,0 +1,175 @@
+namespace bpack
+
+/// Runtime-facing view of an image's config. This is the subset needed to
+/// start a single container process, separate from the build engine's Stage.
+pub struct RunConfig {
+    pub entrypoint: Vec<str>,
+    pub cmd: Vec<str>,
+    pub env: Vec<str>,
+    pub working_dir: str,
+    pub user: str,
+    pub stop_signal: str,
+    pub volumes: Vec<str> = [],
+}
+
+/// An image resolved from the local OCI layout or a registry, prepared for a
+/// container launch. In overlay mode `rootfs` is an empty mount target,
+/// `lower` is the cached read-only image tree, and `upper`/`work` are the
+/// per-container writable overlay dirs. In extract mode `rootfs` contains the
+/// unpacked image and the overlay paths are empty.
+pub struct PreparedRun {
+    pub rootfs: str,
+    pub lower: str,
+    pub upper: str,
+    pub work: str,
+    pub config: RunConfig,
+}
+
+fn native_arch() -> str {
+    if std.os.host_cpu() is .Aarch64 { "arm64" } else { "amd64" }
+}
+
+fn prepare_rootfs_mounts(rootfs: str) needs { std.sys.Fs } fails { oci.Invalid, std.sys.IoError } {
+    let dirs: Vec<str> = ["proc", "dev", "etc"]
+    for name in dirs {
+        let path = "$rootfs/$name"
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Fs.create_dir_mode(path, 493)?
+        } else if !(std.sys.Fs.stat(path)?.kind is .Dir) {
+            fail oci.Invalid { why: "invalid mount point in image: /$name" }
+        }
+    }
+    let hosts = "$rootfs/etc/hosts"
+    if !std.sys.Fs.exists(hosts)? {
+        std.sys.Fs.write(hosts, std.bytes.of_str("127.0.0.1 localhost\n::1 localhost\n"))?
+    }
+}
+
+/// Resolve IMAGE (pulling it when needed) and prepare its rootfs under
+/// `container_dir`. With `overlay == true`, all layers are unpacked once into
+/// the shared bpack cache and per-container upper/work/mount dirs are created;
+/// otherwise all layers are extracted directly into `container_dir/rootfs`.
+pub fn prepare_run(store: str, name: str, authfile: str, pull: bool, container_dir: str, overlay: bool)
+    -> PreparedRun
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, LinuxAttrs, LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    if name == "" { fail oci.Invalid { why: "missing image name" } }
+    let arch = native_arch()
+    let store_root = std.sys.Fs.resolve(store)?
+    std.sys.Fs.make_dir_all(store_root)?
+    let cache = "$store_root/.cache"
+    let cache_dirs: Vec<str> = ["blobs/sha256", "refs", "verified", "roots", "paths", "runs"]
+    for sub in cache_dirs { std.sys.Fs.make_dir_all("$cache/$sub")? }
+    let temp = temp_root(cache)?
+    let ws = Workspace {
+        overlay: false,
+        cache: cache.clone(),
+        store: store_root.clone(),
+        temp: temp.clone(),
+        uids: mapped("uid", LinuxBuild.uid()),
+        gids: mapped("gid", LinuxBuild.gid()),
+    }
+    defer cleanup_workspace(ws)
+    let job = Build { store: store_root.clone(), authfile: authfile.clone(), arch: arch.clone(), pull }
+    let stage = base_image(job, ws, name, arch)?
+    let entrypoint = strings_of(stage.config.get("Entrypoint") ?? "[]")?
+    let cmd = strings_of(stage.config.get("Cmd") ?? "[]")?
+    let env = strings_of(stage.config.get("Env") ?? "[]")?
+    let working_dir = config_string(stage, "WorkingDir", "/")
+    let user = config_string(stage, "User", "")
+    let stop_signal = config_string(stage, "StopSignal", "")
+    let volumes: Vec<str> = []
+    if stage.config.contains("Volumes") && (stage.config.get("Volumes") ?? "null") != "null" {
+        let raw = stage.config.get("Volumes") ?? "{}"
+        let obj = json(raw) ?? .Null
+        if obj is .Object { keys, values } {
+            let _ = values
+            for i in 0..keys.len() {
+                let path = keys.get(i)
+                if path.starts_with("/") { volumes.push(path.clone()) }
+            }
+        }
+    }
+    let base = std.sys.Fs.resolve(container_dir)?
+    std.sys.Fs.make_dir_all(base)?
+    let rootfs = "$base/rootfs"
+    let lower = ""
+    let upper = ""
+    let work = ""
+    if overlay && stage.layers.len() > 0 {
+        stage.base_count = stage.layers.len()
+        lower = lower_tree(ws, stage)?
+        upper = "$base/upper"
+        work = "$base/work"
+        std.sys.Fs.make_dir_all(upper)?
+        std.sys.Fs.make_dir_all(work)?
+        if std.sys.Fs.exists(rootfs)? {
+            if !(std.sys.Fs.stat(rootfs)?.kind is .Dir) { fail oci.Invalid { why: "rootfs path is not a directory: $rootfs" } }
+        } else {
+            std.sys.Fs.make_dir_all(rootfs)?
+        }
+    } else {
+        if std.sys.Fs.exists(rootfs)? {
+            if !(std.sys.Fs.stat(rootfs)?.kind is .Dir) { fail oci.Invalid { why: "rootfs path is not a directory: $rootfs" } }
+            if std.sys.Fs.list(rootfs)?.len() != 0 { fail oci.Invalid { why: "rootfs directory must be empty: $rootfs" } }
+        } else {
+            std.sys.Fs.make_dir_all(rootfs)?
+        }
+        for d in stage.layers { unpack(ws, rootfs, d)? }
+        prepare_rootfs_mounts(rootfs)?
+    }
+    PreparedRun {
+        rootfs,
+        lower,
+        upper,
+        work,
+        config: RunConfig {
+            entrypoint,
+            cmd,
+            env,
+            working_dir: if working_dir == "" { "/" } else { working_dir },
+            user,
+            stop_signal,
+            volumes,
+        },
+    }
+}
+
+/// Materialize all layers of a local image into `container_dir/rootfs` without
+/// adding runtime mount-point directories (used by BuildKit local/tar exporters).
+pub fn materialize_image(store: str, name: str, authfile: str, container_dir: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, LinuxAttrs, LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    if name == "" { fail oci.Invalid { why: "missing image name" } }
+    let arch = native_arch()
+    let store_root = std.sys.Fs.resolve(store)?
+    std.sys.Fs.make_dir_all(store_root)?
+    let cache = "$store_root/.cache"
+    let cache_dirs: Vec<str> = ["blobs/sha256", "refs", "verified", "roots", "paths", "runs"]
+    for sub in cache_dirs { std.sys.Fs.make_dir_all("$cache/$sub")? }
+    let temp = temp_root(cache)?
+    let ws = Workspace {
+        overlay: false,
+        cache: cache.clone(),
+        store: store_root.clone(),
+        temp: temp.clone(),
+        uids: mapped("uid", LinuxBuild.uid()),
+        gids: mapped("gid", LinuxBuild.gid()),
+    }
+    defer cleanup_workspace(ws)
+    let job = Build { store: store_root.clone(), authfile: authfile.clone(), arch: arch.clone(), pull: false }
+    let stage = base_image(job, ws, name, arch)?
+    let base = std.sys.Fs.resolve(container_dir)?
+    std.sys.Fs.make_dir_all(base)?
+    let rootfs = "$base/rootfs"
+    if std.sys.Fs.exists(rootfs)? {
+        if !(std.sys.Fs.stat(rootfs)?.kind is .Dir) { fail oci.Invalid { why: "rootfs path is not a directory: $rootfs" } }
+        if std.sys.Fs.list(rootfs)?.len() != 0 { fail oci.Invalid { why: "rootfs directory must be empty: $rootfs" } }
+    } else {
+        std.sys.Fs.make_dir_all(rootfs)?
+    }
+    for d in stage.layers { unpack(ws, rootfs, d)? }
+    rootfs
+}

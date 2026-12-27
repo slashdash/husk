@@ -1,0 +1,44 @@
+namespace runtime
+
+test "dns packet helpers resolve hosts and build A/AAAA answers" {
+    let hosts = "127.0.0.1 localhost\n10.88.0.2 bpeer peerhost\nfd00:10:88:0::2 bpeer peerhost\n"
+    let a = dns_lookup_hosts(hosts, "bpeer")
+    assert a.found && a.v4.len() == 1 && a.v4[0] == "10.88.0.2"
+    assert a.v6.len() == 1 && a.v6[0] == "fd00:10:88:0::2"
+    let u = dns_lookup_hosts(hosts, "unknown")
+    assert !u.found && u.v4.len() == 0
+    // Query bytes for bpeer A: id 0x1234, RD, qd=1, labels, qtype 1, qclass 1.
+    let query: Vec<u8> = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 5, 'b', 'p', 'e', 'e', 'r', 0, 0, 1, 0, 1]
+    let q = dns_parse_query(query.view_of()) ?? fail Invalid { why: "parse query" }
+    assert q.id == 0x1234 && q.rd && q.name == "bpeer" && q.qtype == 1 && q.qclass == 1
+    let resp = dns_local_response(q, a)
+    assert resp[0] == 0x12 && resp[1] == 0x34 && resp[3] == 0x80
+    assert resp[6] == 0 && resp[7] == 1
+    assert resp.len() == 39
+    assert resp[23] == 0xc0 && resp[24] == 0x0c && resp[35] == 10 && resp[36] == 88 && resp[37] == 0 && resp[38] == 2
+    let q6 = DnsQuestion { id: 0x4321, rd: true, name: "bpeer", qtype: 28, qclass: 1 }
+    let resp6 = dns_local_response(q6, a)
+    assert resp6[6] == 0 && resp6[7] == 1
+    let nx = dns_error_response(q, 3)
+    assert nx[3] == 0x83
+}
+
+test "dns socket bind uses IPv4 layout" {
+    provide { Linux } {
+        let fd = Linux.socket(2, 2 | SOCK_CLOEXEC, 0)?
+        let addr = SockAddrIn4 { family: 2, port: dns_port_be(18099), addr: [127, 0, 0, 1], zero: [0; 8] }
+        let _ = Linux.bind_in(fd, addr, 16)?
+        let _ = Linux.close(fd)
+    }
+}
+
+test "dns bind_in writes the expected sockaddr bytes" {
+    provide { Linux, std.sys.SystemFs } {
+        let fd = Linux.socket(2, 2 | SOCK_CLOEXEC, 0)?
+        let addr = SockAddrIn4 { family: 2, port: dns_port_be(18099), addr: [127, 0, 0, 11], zero: [0; 8] }
+        let _ = Linux.bind_in(fd, addr, 16)?
+        let text = std.sys.Fs.read_text("/proc/net/udp") ?? ""
+        let _ = Linux.close(fd)
+        assert text.contains("0B00007F:46B3")
+    }
+}

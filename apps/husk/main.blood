@@ -1,0 +1,1468 @@
+namespace husk
+
+const USAGE: str = "usage: husk run [--name NAME] [-d|--detach] [-i|--interactive] [-t|--tty] [--keep] [--rm] [--restart POLICY] [--pull] [--authfile FILE] [-e KEY[=VALUE]] [-w DIR] [--hostname NAME] [--network none|host|bridge] [-p HOST:CONTAINER[/tcp|udp]] [-v SOURCE:TARGET[:ro]] [--mount type=bind|volume,source=SRC,target=DST[,readonly]] [--read-only] [--tmpfs DIR] [--memory SIZE] [--memory-swap SIZE|-1] [--cpus N] [--cpu-shares N] [--cpuset-cpus LIST] [--cpuset-mems LIST] [--pids-limit N] [--blkio-weight N] [--security-opt KEY=VALUE] [--log-driver DRIVER] [--log-opt KEY=VALUE] IMAGE [COMMAND...]\n       husk create [--name NAME] [-i] [-t] [--rm] [--restart POLICY] [--pull] [--authfile FILE] [-e KEY[=VALUE]] [-w DIR] [--hostname NAME] [--network none|host|bridge] [-p HOST:CONTAINER[/tcp|udp]] [-v SOURCE:TARGET[:ro]] [--mount type=bind|volume,source=SRC,target=DST[,readonly]] [--read-only] [--tmpfs DIR] [--memory SIZE] [--memory-swap SIZE|-1] [--cpus N] [--cpu-shares N] [--cpuset-cpus LIST] [--cpuset-mems LIST] [--pids-limit N] [--blkio-weight N] [--security-opt KEY=VALUE] [--log-driver DRIVER] [--log-opt KEY=VALUE] IMAGE [COMMAND...]\n       husk start [-a|--attach] NAME...\n       husk stop [-t SECONDS] NAME...\n       husk kill [-s SIGNAL] NAME...\n       husk rm [-f] NAME...\n       husk ps\n       husk logs [-f] NAME\n       husk inspect NAME\n       husk volume create NAME\n       husk volume ls\n       husk volume inspect NAME\n       husk volume rm NAME...\n       husk volumes\n       husk build [-t IMAGE]... [-f FILE] [--target STAGE] [--build-arg KEY=VALUE] [--pull] [--no-cache] [--platform linux/amd64|linux/arm64] [--authfile FILE] CONTEXT\n       husk images\n       husk tag SOURCE TARGET\n       husk push [--authfile FILE] IMAGE [TARGET]
+       husk pull IMAGE
+       husk login [-u USERNAME] [-p PASSWORD|--password-stdin] [SERVER]
+       husk logout [SERVER]
+       husk search [--limit N] TERM\n       husk rmi IMAGE...\n       husk prune [--dry-run]\n       husk restart [-t SECONDS] NAME...\n       husk events [--filter KEY=VALUE]... [--since TIME] [--until TIME] [--follow]
+       husk pause NAME...
+       husk unpause NAME...
+       husk rename OLD NEW
+       husk stats [NAME...]
+       husk top NAME
+       husk save [-o FILE] IMAGE...
+       husk load [-i FILE]
+       husk cp CONTAINER:PATH HOST_PATH | cp HOST_PATH CONTAINER:PATH
+       husk diff CONTAINER
+       husk commit [-m MESSAGE] [-a AUTHOR] CONTAINER [REPO[:TAG]]
+       husk export [-o FILE] CONTAINER
+       husk import [-c CMD] [-e KEY[=VALUE]] FILE [REPO[:TAG]]
+       husk logs prune [--dry-run]
+       husk network create [--driver DRIVER] [--subnet CIDR] [--gateway IP] [--label K=V] NAME
+       husk network ls
+       husk network inspect NAME
+       husk network rm NAME...
+       husk network connect NETWORK CONTAINER
+       husk network disconnect NETWORK CONTAINER
+       husk network cleanup
+       husk deploy apply -f FILE
+       husk deploy status [APP]
+       husk deploy list
+       husk deploy rm APP
+       husk proxy --listen ADDR [--tls-listen ADDR --cert FILE --key FILE --tls-host NAME]
+       husk daemon [--socket PATH]"
+
+fn line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+fn data_dir(override_name: str, suffix: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var(override_name) ?? ""
+    if base != "" { return base }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !data.starts_with("/") {
+        let home = std.sys.home_dir() ?? return ""
+        data = "$home/.local/share"
+    }
+    "$data/$suffix"
+}
+
+fn store_root() -> str needs { std.sys.Env } { data_dir("BPACK_STORE", "bpack/images") }
+
+fn required_store() -> str needs { std.sys.Env } fails { oci.Invalid } {
+    let store = store_root()
+    if store == "" { fail oci.Invalid { why: "set BPACK_STORE or XDG_DATA_HOME" } }
+    store
+}
+
+fn state_root() -> str needs { std.sys.Env } { data_dir("HUSK_HOME", "husk") }
+
+fn required_home() -> str needs { std.sys.Env } fails { runtime.Invalid } {
+    let home = state_root()
+    if home == "" { fail runtime.Invalid { why: "set HUSK_HOME or HOME" } }
+    home
+}
+
+struct RunOptions {
+    image: str = ""
+    pull: bool = false
+    authfile: str = ""
+    keep: bool = false
+    detach: bool = false
+    name: str = ""
+    hostname: str = "husk"
+    workdir: str = ""
+    network: str = ""
+    ports: Vec<str> = []
+    read_only: bool = false
+    auto_remove: bool = false
+    tty: bool = false
+    stdin_open: bool = false
+    restart: str = ""
+    tmpfs: Vec<str> = []
+    volume_specs: Vec<str> = []
+    mount_specs: Vec<str> = []
+    memory: str = ""
+    cpus: str = ""
+    pids_limit: str = ""
+    memory_swap: str = ""
+    cpu_shares: str = ""
+    cpuset_cpus: str = ""
+    cpuset_mems: str = ""
+    blkio_weight: str = ""
+    log_driver: str = ""
+    log_config: Map<str, str> = Map.new()
+    seccomp_profile: str = ""
+    labels: Map<str, str> = Map.new()
+    health_cmd: str = ""
+    health_argv: Vec<str> = []
+    health_interval: str = ""
+    health_timeout: str = ""
+    health_retries: str = ""
+    health_start: str = ""
+    env: Vec<str> = []
+    command: Vec<str> = []
+}
+
+fn set_security_opt(mut opts: RunOptions, raw: str) fails { oci.Invalid } {
+    let pair = raw.split_once("=") ?? fail oci.Invalid { why: "invalid --security-opt: $raw" }
+    let key = std.text.ascii_lower_str(pair.before.trim())
+    let value = pair.after.trim()
+    if key == "seccomp" {
+        if value == "" { fail oci.Invalid { why: "empty seccomp option" } }
+        opts.seccomp_profile = value.clone()
+    } else if key == "no-new-privileges" || key == "label" || key == "apparmor" {
+        // no_new_privs is always set; other MAC labels are not implemented.
+    } else {
+        fail oci.Invalid { why: "unsupported --security-opt: $raw" }
+    }
+}
+
+fn push_label(mut labels: Map<str, str>, raw: str) fails { oci.Invalid } {
+    let pair = raw.split_once("=") ?? fail oci.Invalid { why: "invalid label (expected KEY=VALUE): $raw" }
+    if pair.before.trim() == "" { fail oci.Invalid { why: "invalid empty label key" } }
+    labels.insert(pair.before.clone(), pair.after.clone())
+}
+
+fn env_assignment(value: str) -> Option<str> needs { std.sys.Env } {
+    if value.contains("=") { return .Some(value.clone()) }
+    if std.sys.Env.var(value) is .Some(inherited) { return .Some("$value=$inherited") }
+    .None
+}
+
+fn push_log_opt(mut opts: RunOptions, raw: str) fails { oci.Invalid } {
+    let pair = raw.split_once("=") ?? fail oci.Invalid { why: "log option must be KEY=VALUE: $raw" }
+    let key = pair.before.trim()
+    if key == "" { fail oci.Invalid { why: "empty log option key" } }
+    if key != "max-size" && key != "max-file" { fail oci.Invalid { why: "unsupported log option: $key" } }
+    opts.log_config.insert(key.clone(), pair.after.trim().clone())
+}
+
+fn push_env(mut env: Vec<str>, value: str) needs { std.sys.Env } {
+    if env_assignment(value) is .Some(item) { env.push(item) }
+}
+
+fn run_args(words: Vec<str>) -> RunOptions needs { std.sys.Env, std.sys.Fs } fails { oci.Invalid } {
+    let opts = RunOptions {}
+    opts.authfile = authfile_resolved()
+    let i: u64 = 0
+    let options_done = false
+    while i < words.len() {
+        let token = words[i]
+        if opts.image != "" {
+            // Allow a conventional `--` between the image and its command.
+            if token == "--" && opts.command.len() == 0 {
+                i += 1
+                continue
+            }
+            opts.command.push(token.clone())
+            i += 1
+            continue
+        }
+        if options_done || !token.starts_with("-") || token == "-" {
+            opts.image = token.clone()
+            i += 1
+            continue
+        }
+        if token == "--" { options_done = true; i += 1; continue }
+        if token == "--pull" { opts.pull = true; i += 1; continue }
+        if token == "--keep" { opts.keep = true; i += 1; continue }
+        if token == "--rm" { opts.auto_remove = true; i += 1; continue }
+        if token == "-d" || token == "--detach" { opts.detach = true; i += 1; continue }
+        if token == "-i" || token == "--interactive" { opts.stdin_open = true; i += 1; continue }
+        if token == "-t" || token == "--tty" { opts.tty = true; i += 1; continue }
+        if token == "-it" || token == "-ti" { opts.stdin_open = true; opts.tty = true; i += 1; continue }
+        if token == "--read-only" { opts.read_only = true; i += 1; continue }
+        if token == "-e" || token == "--env" || token == "-w" || token == "--workdir" ||
+            token == "--hostname" || token == "--authfile" || token == "--name" ||
+            token == "--network" || token == "-p" || token == "--publish" ||
+            token == "-v" || token == "--volume" || token == "--mount" || token == "--restart" ||
+            token == "--tmpfs" || token == "--memory" || token == "--cpus" || token == "--pids-limit" ||
+            token == "--memory-swap" || token == "--cpu-shares" || token == "--cpuset-cpus" ||
+            token == "--cpuset-mems" || token == "--blkio-weight" || token == "--security-opt" ||
+            token == "--log-driver" || token == "--log-opt" ||
+            token == "-l" || token == "--label" || token == "--health-cmd" ||
+            token == "--health-interval" || token == "--health-timeout" ||
+            token == "--health-retries" || token == "--health-start-period" {
+            if i + 1 >= words.len() { fail oci.Invalid { why: "missing value for $token" } }
+            let value = words[i + 1]
+            if token == "-e" || token == "--env" { push_env(mut opts.env, value) }
+            else if token == "-w" || token == "--workdir" { opts.workdir = value.clone() }
+            else if token == "--hostname" { opts.hostname = value.clone() }
+            else if token == "--authfile" { opts.authfile = value.clone() }
+            else if token == "--network" { opts.network = value.clone() }
+            else if token == "-p" || token == "--publish" { opts.ports.push(value.clone()) }
+            else if token == "-v" || token == "--volume" { opts.volume_specs.push(value.clone()) }
+            else if token == "--mount" { opts.mount_specs.push(value.clone()) }
+            else if token == "--restart" { opts.restart = value.clone() }
+            else if token == "--tmpfs" { opts.tmpfs.push(value.clone()) }
+            else if token == "--memory" { opts.memory = value.clone() }
+            else if token == "--cpus" { opts.cpus = value.clone() }
+            else if token == "--pids-limit" { opts.pids_limit = value.clone() }
+            else if token == "--memory-swap" { opts.memory_swap = value.clone() }
+            else if token == "--cpu-shares" { opts.cpu_shares = value.clone() }
+            else if token == "--cpuset-cpus" { opts.cpuset_cpus = value.clone() }
+            else if token == "--cpuset-mems" { opts.cpuset_mems = value.clone() }
+            else if token == "--blkio-weight" { opts.blkio_weight = value.clone() }
+            else if token == "--log-driver" { opts.log_driver = value.clone() }
+            else if token == "--log-opt" { push_log_opt(mut opts, value)? }
+            else if token == "--security-opt" { set_security_opt(mut opts, value)? }
+            else if token == "-l" || token == "--label" { push_label(mut opts.labels, value)? }
+            else if token == "--health-cmd" { opts.health_cmd = value.clone() }
+            else if token == "--health-interval" { opts.health_interval = value.clone() }
+            else if token == "--health-timeout" { opts.health_timeout = value.clone() }
+            else if token == "--health-retries" { opts.health_retries = value.clone() }
+            else if token == "--health-start-period" { opts.health_start = value.clone() }
+            else { opts.name = value.clone() }
+            i += 2
+            continue
+        }
+        if token.starts_with("--env=") { push_env(mut opts.env, token[6..token.len()].clone()); i += 1; continue }
+        if token.starts_with("--workdir=") { opts.workdir = token[10..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--hostname=") { opts.hostname = token[11..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--authfile=") { opts.authfile = token[11..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--name=") { opts.name = token[7..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--network=") { opts.network = token[10..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--publish=") { opts.ports.push(token[10..token.len()].clone()); i += 1; continue }
+        if token.starts_with("--volume=") { opts.volume_specs.push(token[9..token.len()].clone()); i += 1; continue }
+        if token.starts_with("-v=") { opts.volume_specs.push(token[3..token.len()].clone()); i += 1; continue }
+        if token.starts_with("--mount=") { opts.mount_specs.push(token[8..token.len()].clone()); i += 1; continue }
+        if token.starts_with("--restart=") { opts.restart = token[10..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--tmpfs=") { opts.tmpfs.push(token[8..token.len()].clone()); i += 1; continue }
+        if token.starts_with("--memory=") { opts.memory = token[9..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--cpus=") { opts.cpus = token[7..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--pids-limit=") { opts.pids_limit = token[13..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--memory-swap=") { opts.memory_swap = token[14..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--cpu-shares=") { opts.cpu_shares = token[13..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--cpuset-cpus=") { opts.cpuset_cpus = token[14..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--cpuset-mems=") { opts.cpuset_mems = token[14..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--blkio-weight=") { opts.blkio_weight = token[15..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--log-driver=") { opts.log_driver = token[13..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--log-opt=") { push_log_opt(mut opts, token[10..token.len()].clone())?; i += 1; continue }
+        if token.starts_with("--security-opt=") { set_security_opt(mut opts, token[15..token.len()].clone())?; i += 1; continue }
+        if token.starts_with("--label=") { push_label(mut opts.labels, token[8..token.len()].clone())?; i += 1; continue }
+        if token.starts_with("--health-cmd=") { opts.health_cmd = token[13..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--health-interval=") { opts.health_interval = token[18..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--health-timeout=") { opts.health_timeout = token[17..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--health-retries=") { opts.health_retries = token[17..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--health-start-period=") { opts.health_start = token[22..token.len()].clone(); i += 1; continue }
+        fail oci.Invalid { why: "unknown option: $token" }
+    }
+    if opts.image == "" { fail oci.Invalid { why: USAGE } }
+    opts
+}
+
+fn cmd_run(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+    fails { oci.Invalid, runtime.Invalid, std.os.Errno, std.Malformed, std.sys.IoError }
+{
+    let opts = run_args(words)?
+    let home = required_home()?
+    let store = required_store()?
+    let persistent = opts.name != "" || opts.detach
+    let keep = opts.keep
+    let config = create_container(home, store, opts)?
+    let dir = container_path(home, config.name)
+    defer { if !persistent && !keep { remove_warn(dir) } }
+    if opts.detach {
+        let code = start_container(home, config.name, true)?
+        if code == 0 { line(config.name)? }
+        return code
+    }
+    let code = start_container(home, config.name, false)?
+    if keep { std.sys.Stdio.eprintln("container directory: $dir") }
+    code
+}
+
+fn cmd_create(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux }
+    fails { oci.Invalid, runtime.Invalid, std.Malformed, std.sys.IoError }
+{
+    let opts = run_args(words)?
+    if opts.detach { fail oci.Invalid { why: "--detach is only valid with run" } }
+    let home = required_home()?
+    let store = required_store()?
+    let config = create_container(home, store, opts)?
+    line(config.name)?
+    0u8
+}
+
+fn cmd_start(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.os.Errno, std.Malformed, std.sys.IoError }
+{
+    let home = required_home()?
+    let attached = false
+    let names: Vec<str> = []
+    for token in words {
+        if token == "-a" || token == "--attach" { attached = true; continue }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        names.push(token.clone())
+    }
+    if names.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    let last: u8 = 0
+    for name in names {
+        let code = start_container(home, name, !attached)?
+        if !attached { line(name)? }
+        if code != 0 { last = code }
+    }
+    last
+}
+
+fn cmd_stop(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    let home = required_home()?
+    let timeout_s: u64 = 10
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-t" || token == "--time" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: "missing timeout value" } }
+            timeout_s = std.text.parse_u64(words[i + 1]) ?? fail runtime.Invalid { why: "invalid timeout" }
+            i += 2
+            continue
+        }
+        if token.starts_with("--time=") {
+            timeout_s = std.text.parse_u64(token[7..token.len()]) ?? fail runtime.Invalid { why: "invalid timeout" }
+            i += 1
+            continue
+        }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        names.push(token.clone())
+        i += 1
+    }
+    if names.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    for name in names {
+        stop_container(home, name, timeout_s)?
+        line(name)?
+    }
+    0u8
+}
+
+fn cmd_kill(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    let home = required_home()?
+    let signal_text = "KILL"
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-s" || token == "--signal" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: "missing signal value" } }
+            signal_text = words[i + 1].clone()
+            i += 2
+            continue
+        }
+        if token.starts_with("--signal=") {
+            signal_text = token[9..token.len()].clone()
+            i += 1
+            continue
+        }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        names.push(token.clone())
+        i += 1
+    }
+    if names.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    let sig = signal_number(signal_text, 9)
+    for name in names {
+        kill_container(home, name, sig)?
+        line(name)?
+    }
+    0u8
+}
+
+fn cmd_rm(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let home = required_home()?
+    let force = false
+    let names: Vec<str> = []
+    for token in words {
+        if token == "-f" || token == "--force" { force = true; continue }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        names.push(token.clone())
+    }
+    if names.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    for name in names {
+        remove_container(home, name, force)?
+        line(name)?
+    }
+    0u8
+}
+
+fn cmd_restart(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed, std.os.Errno }
+{
+    let home = required_home()?
+    let timeout_s: u64 = 10
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-t" || token == "--time" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: "missing timeout value" } }
+            timeout_s = std.text.parse_u64(words[i + 1]) ?? fail runtime.Invalid { why: "invalid timeout" }
+            i += 2
+            continue
+        }
+        if token.starts_with("--time=") {
+            timeout_s = std.text.parse_u64(token[7..token.len()]) ?? fail runtime.Invalid { why: "invalid timeout" }
+            i += 1
+            continue
+        }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        names.push(token.clone())
+        i += 1
+    }
+    if names.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    for name in names {
+        stop_container(home, name, timeout_s)?
+        let code = start_container(home, name, true)?
+        if code != 0 { return code }
+        line(name)?
+    }
+    0u8
+}
+
+fn event_bound(raw: str, now_ns: i64) -> i64 fails { runtime.Invalid } {
+    if raw.trim() == "" { return 0 }
+    if parse_event_time_ns(raw) is .Some(t) { return t }
+    let d = parse_duration_ns(raw)?
+    now_ns - d.to_i64()
+}
+
+fn cmd_events(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, std.sys.Clock, runtime.Linux }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let home = required_home()?
+    let filters = EventFilters {}
+    let follow = false
+    let since_raw = ""
+    let until_raw = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-f" || token == "--follow" { follow = true; i += 1; continue }
+        if token == "--filter" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            if !event_filter_add(mut filters, words[i + 1]) { fail runtime.Invalid { why: "invalid event filter: ${words[i + 1]}" } }
+            i += 2
+            continue
+        }
+        if token.starts_with("--filter=") {
+            let raw = token[9..token.len()].clone()
+            if !event_filter_add(mut filters, raw) { fail runtime.Invalid { why: "invalid event filter: $raw" } }
+            i += 1
+            continue
+        }
+        if token == "--since" || token == "--until" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            if token == "--since" { since_raw = words[i + 1].clone() } else { until_raw = words[i + 1].clone() }
+            i += 2
+            continue
+        }
+        if token.starts_with("--since=") { since_raw = token[8..token.len()].clone(); i += 1; continue }
+        if token.starts_with("--until=") { until_raw = token[8..token.len()].clone(); i += 1; continue }
+        fail runtime.Invalid { why: USAGE }
+    }
+    let now = std.time.wall_ns()
+    let since_ns = event_bound(since_raw, now)?
+    let until_ns = event_bound(until_raw, now)?
+    let path = events_file(home)
+    let cursor = EventCursor {}
+    loop {
+        let _ = drain_events(path, mut cursor, filters, since_ns, until_ns, -1)?
+        if !follow { break }
+        if until_ns > 0 && std.time.wall_ns() >= until_ns { break }
+        let _ = std.sys.SleepSys.usleep(50_000)
+    }
+    0u8
+}
+
+fn cmd_login(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let username = std.sys.Env.var("REGISTRY_USERNAME") ?? ""
+    let password = std.sys.Env.var("REGISTRY_PASSWORD") ?? ""
+    let server = ""
+    let password_stdin = false
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-u" || token == "--username" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            username = words[i + 1].clone()
+            i += 2
+            continue
+        }
+        if token.starts_with("--username=") { username = token[11..token.len()].clone(); i += 1; continue }
+        if token == "-p" || token == "--password" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            password = words[i + 1].clone()
+            i += 2
+            continue
+        }
+        if token.starts_with("--password=") { password = token[11..token.len()].clone(); i += 1; continue }
+        if token == "--password-stdin" { password_stdin = true; i += 1; continue }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        if server != "" { fail runtime.Invalid { why: USAGE } }
+        server = token.clone()
+        i += 1
+    }
+    // Read password from stdin when requested (bounded line).
+    if password_stdin {
+        let raw = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        while raw.len() < 4096 {
+            chunk.clear()
+            let n = std.sys.Stdio.read_in(mut chunk)?
+            if n == 0 { break }
+            raw.push_bytes(chunk.view_of())
+            if chunk.view_of()[chunk.len() - 1] == '\n' { break }
+        }
+        let text = raw.into_str() ?? fail runtime.Invalid { why: "invalid password on stdin" }
+        password = text.trim().clone()
+    }
+    let path = store_login(server, username, password)?
+    let _ = path
+    line("Login Succeeded")?
+    0u8
+}
+
+fn cmd_logout(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    if words.len() > 1 { fail runtime.Invalid { why: USAGE } }
+    let server = if words.len() == 1 { words[0].clone() } else { "" }
+    let path = store_logout(server)?
+    if path != "" { line("Removing login credentials for ${normalize_server(server)}")? }
+    line("Logout Succeeded")?
+    0u8
+}
+
+fn cmd_search(words: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let limit: u64 = 25
+    let term = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "--limit" || token == "-n" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            limit = std.text.parse_u64(words[i + 1]) ?? fail runtime.Invalid { why: "invalid search limit" }
+            i += 2
+            continue
+        }
+        if token.starts_with("--limit=") {
+            limit = std.text.parse_u64(token[8..token.len()]) ?? fail runtime.Invalid { why: "invalid search limit" }
+            i += 1
+            continue
+        }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        if term != "" { fail runtime.Invalid { why: USAGE } }
+        term = token.clone()
+        i += 1
+    }
+    if term == "" { fail runtime.Invalid { why: USAGE } }
+    let results = search_dockerhub(term, limit)?
+    line("NAME\tDESCRIPTION\tSTARS\tOFFICIAL\tAUTOMATED")?
+    for r in results {
+        let official = if r.official { "[OK]" } else { "" }
+        let automated = if r.automated { "[OK]" } else { "" }
+        line("${r.name}\t${r.description}\t${r.stars}\t$official\t$automated")?
+    }
+    0u8
+}
+
+fn cmd_pull(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    if words.len() != 1 { fail oci.Invalid { why: USAGE } }
+    let store = required_store()?
+    let authfile = authfile_resolved()
+    let tag = bpack.pull_image(store, words[0], authfile)?
+    line(tag)?
+    0u8
+}
+
+fn cmd_push(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let store = required_store()?
+    let authfile = authfile_resolved()
+    let source = ""
+    let target = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "--authfile" {
+            if i + 1 >= words.len() { fail oci.Invalid { why: USAGE } }
+            authfile = words[i + 1].clone()
+            i += 2
+            continue
+        }
+        if token.starts_with("--authfile=") { authfile = token[11..token.len()].clone(); i += 1; continue }
+        if token.starts_with("-") { fail oci.Invalid { why: USAGE } }
+        if source == "" { source = token.clone() }
+        else if target == "" { target = token.clone() }
+        else { fail oci.Invalid { why: USAGE } }
+        i += 1
+    }
+    if source == "" { fail oci.Invalid { why: USAGE } }
+    let normalized = bpack.image_name(source)?
+    let destination = if target == "" { source.clone() } else { target.clone() }
+    let digest = bpack.push(store, normalized, destination, authfile)?
+    line(digest)?
+    0u8
+}
+
+fn simple_container_action(words: Vec<str>, pause: bool) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    if words.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    let home = required_home()?
+    for name in words {
+        if name.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        if pause { pause_container(home, name)? } else { unpause_container(home, name)? }
+        line(name)?
+    }
+    0u8
+}
+
+fn cmd_pause(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    simple_container_action(words, true)?
+}
+
+fn cmd_unpause(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    simple_container_action(words, false)?
+}
+
+fn cmd_rename(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    if words.len() != 2 { fail runtime.Invalid { why: USAGE } }
+    let home = required_home()?
+    rename_container(home, words[0], words[1])?
+    line(words[1])?
+    0u8
+}
+
+fn cmd_stats(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.SleepSys, runtime.Linux, std.os.Libc, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    let home = required_home()?
+    let names: Vec<str> = []
+    for token in words {
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        names.push(token.clone())
+    }
+    print_stats(home, names)?
+    0u8
+}
+
+fn cmd_top(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, runtime.Linux, std.sys.SleepSys, std.sys.Clock, std.os.Libc }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    if words.len() != 1 { fail runtime.Invalid { why: USAGE } }
+    let home = required_home()?
+    print_top(home, words[0])?
+    0u8
+}
+
+fn cmd_save(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, runtime.Linux }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let store = required_store()?
+    let dest = ""
+    let images: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-o" || token == "--output" {
+            if i + 1 >= words.len() { fail oci.Invalid { why: USAGE } }
+            dest = words[i + 1].clone()
+            i += 2
+            continue
+        }
+        if token.starts_with("--output=") { dest = token[9..token.len()].clone(); i += 1; continue }
+        if token.starts_with("-") { fail oci.Invalid { why: USAGE } }
+        images.push(token.clone())
+        i += 1
+    }
+    if images.len() == 0 || dest == "" { fail oci.Invalid { why: USAGE } }
+    let normalized: Vec<str> = []
+    let tags: Vec<str> = []
+    for name in images {
+        normalized.push(bpack.image_name(name)?)
+        tags.push(name.clone())
+    }
+    if dest == "-" {
+        save_docker_images_fd(store, normalized, tags, 1, "$store/.cache/export")?
+    } else {
+        save_docker_images(store, normalized, tags, dest)?
+    }
+    0u8
+}
+
+fn cmd_load(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let store = required_store()?
+    let input = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-i" || token == "--input" {
+            if i + 1 >= words.len() { fail oci.Invalid { why: USAGE } }
+            input = words[i + 1].clone()
+            i += 2
+            continue
+        }
+        if token.starts_with("--input=") { input = token[8..token.len()].clone(); i += 1; continue }
+        fail oci.Invalid { why: USAGE }
+    }
+    if input == "" || input == "-" {
+        std.sys.Fs.make_dir_all("$store/.cache")?
+        let temp_dir = try { std.os.temp_dir("$store/.cache", "load")? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "$store/.cache"),
+        }
+        defer { let _ = try std.sys.Fs.remove_tree(temp_dir) }
+        let path = "$temp_dir/archive.tar"
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        let raw = std.os.into_raw(move fd)
+        let buf: [u8; 65536] = [0; 65536]
+        try {
+            while true {
+                let n = runtime.Linux.read(0, mut buf) ?? -1
+                if n < 0 { fail oci.Invalid { why: "cannot read image archive from stdin" } }
+                if n == 0 { break }
+                if !runtime.write_all_fd(raw, buf[0..n.to_u64()]) {
+                    fail oci.Invalid { why: "cannot spool image archive" }
+                }
+            }
+            let _ = runtime.Linux.close(raw)
+        } catch {
+            err => {
+                let _ = runtime.Linux.close(raw)
+                fail err
+            },
+        }
+        for tag in load_docker_image(store, path)? { line(tag)? }
+    } else {
+        for tag in load_docker_image(store, input)? { line(tag)? }
+    }
+    0u8
+}
+
+fn parse_container_ref(home: str, raw: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let pair = raw.split_once(":") ?? return .None
+    if container_dir_optional(home, pair.before) is .None { return .None }
+    .Some((pair.before.clone(), pair.after.clone()))
+}
+
+fn cmd_cp(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    if words.len() != 2 { fail runtime.Invalid { why: USAGE } }
+    let home = required_home()?
+    let src_ref = parse_container_ref(home, words[0])
+    let dst_ref = parse_container_ref(home, words[1])
+    if src_ref is .Some(src_c) && dst_ref is .None {
+        let (name, path) = src_c
+        let dir = existing_container_dir(home, name)?
+        let config = read_config(dir)?
+        let rel = container_rel(if path == "" { "/" } else { path })?
+        let target = words[1].clone()
+        if std.sys.Fs.exists(target) ?? false {
+            if std.sys.Fs.stat(target)?.kind is .Dir && rel != "" {
+                let base = std.path.file_name(rel) ?? ""
+                if base != "" { target = "$target/$base" }
+            }
+        }
+        let container_path = if rel == "" { "/" } else { "/$rel" }
+        if !copy_out_file(config, container_path, target) { fail runtime.Invalid { why: "cannot copy from container: $name" } }
+        return 0u8
+    }
+    if dst_ref is .Some(dst_c) && src_ref is .None {
+        let (name, path) = dst_c
+        let dir = existing_container_dir(home, name)?
+        let config = read_config(dir)?
+        let dest_path = if path == "" { "/" } else { path.clone() }
+        if !copy_in_file(config, words[0], dest_path) { fail runtime.Invalid { why: "cannot copy into container: $name" } }
+        return 0u8
+    }
+    fail runtime.Invalid { why: "cp requires exactly one CONTAINER:PATH side" }
+}
+
+fn cmd_export(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    let home = required_home()?
+    let out = ""
+    let name = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-o" || token == "--output" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            out = words[i + 1].clone()
+            i += 2
+            continue
+        }
+        if token.starts_with("--output=") { out = token[9..token.len()].clone(); i += 1; continue }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        if name != "" { fail runtime.Invalid { why: USAGE } }
+        name = token.clone()
+        i += 1
+    }
+    if name == "" || out == "" { fail runtime.Invalid { why: USAGE } }
+    let dir = existing_container_dir(home, name)?
+    let config = read_config(dir)?
+    if out == "-" {
+        std.sys.Fs.make_dir_all(home)?
+        let temp = try { std.os.temp_dir(home, "export")? } catch { std.os.Errno { .. } => fail runtime.Invalid { why: "cannot create export workspace" } }
+        defer { let _ = try std.sys.Fs.remove_tree(temp) }
+        let path = "$temp/rootfs.tar"
+        if !archive_export(config, "/", path) { fail runtime.Invalid { why: "cannot export container: $name" } }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        while true {
+            chunk.clear()
+            let n = std.sys.Fs.read_some(fd, mut chunk)?
+            if n == 0 { break }
+            std.sys.Stdio.write_out(chunk.view_of())?
+        }
+    } else {
+        if !archive_export(config, "/", out) { fail runtime.Invalid { why: "cannot export container: $name" } }
+    }
+    0u8
+}
+
+fn cmd_import(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+    fails { runtime.Invalid, oci.Invalid, std.sys.IoError }
+{
+    let home = required_home()?
+    let store = required_store()?
+    let file = ""
+    let tag = ""
+    let changes: Vec<str> = []
+    let env: Vec<str> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-c" || token == "--change" || token == "-e" || token == "--env" || token == "-m" || token == "--message" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            let value = words[i + 1]
+            if token == "-c" || token == "--change" { changes.push(value.clone()) }
+            else if token == "-e" || token == "--env" { env.push(value.clone()) }
+            i += 2
+            continue
+        }
+        if token.starts_with("--change=") { changes.push(token[9..token.len()].clone()); i += 1; continue }
+        if token.starts_with("--env=") { env.push(token[6..token.len()].clone()); i += 1; continue }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        if file == "" { file = token.clone() }
+        else if tag == "" { tag = token.clone() }
+        else { fail runtime.Invalid { why: USAGE } }
+        i += 1
+    }
+    if file == "" { fail runtime.Invalid { why: USAGE } }
+    let target = if tag == "" { "docker.io/library/imported:latest" } else { tag.clone() }
+    let normalized = bpack.image_name(target)?
+    std.sys.Fs.make_dir_all(home)?
+    let temp = try { std.os.temp_dir(home, "import")? } catch { std.os.Errno { .. } => fail runtime.Invalid { why: "cannot create import workspace" } }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let root = "$temp/rootfs"
+    std.sys.Fs.create_dir_mode(root, 493)?
+    if !extract_archive_to_dir(root, file) { fail runtime.Invalid { why: "cannot extract import archive: $file" } }
+    let opts = oci.Options { tag: normalized.clone() }
+    opts.env = env
+    apply_image_changes(mut opts, changes)?
+    let _ = bpack.commit_directory(store, normalized, root, mut opts)?
+    line(normalized)?
+    0u8
+}
+
+fn cmd_commit(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild }
+    fails { runtime.Invalid, oci.Invalid, std.sys.IoError, std.Malformed }
+{
+    let home = required_home()?
+    let store = required_store()?
+    let name = ""
+    let tag = ""
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if token == "-m" || token == "--message" || token == "-a" || token == "--author" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: USAGE } }
+            i += 2
+            continue
+        }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        if name == "" { name = token.clone() }
+        else if tag == "" { tag = token.clone() }
+        else { fail runtime.Invalid { why: USAGE } }
+        i += 1
+    }
+    if name == "" { fail runtime.Invalid { why: USAGE } }
+    let dir = existing_container_dir(home, name)?
+    let config = read_config(dir)?
+    let ref = if tag == "" { "$name:latest" } else { tag.clone() }
+    let normalized = bpack.image_name(ref)?
+    if !commit_container_rootfs(config, store, normalized) { fail runtime.Invalid { why: "cannot commit container: $name" } }
+    line(normalized)?
+    0u8
+}
+
+fn cmd_diff(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { runtime.Invalid, oci.Invalid, std.sys.IoError, std.Malformed }
+{
+    if words.len() != 1 { fail runtime.Invalid { why: USAGE } }
+    let home = required_home()?
+    let store = required_store()?
+    let dir = existing_container_dir(home, words[0])?
+    let config = read_config(dir)?
+    std.sys.Fs.make_dir_all(home)?
+    let temp = try { std.os.temp_dir(home, "diff")? } catch { std.os.Errno { .. } => fail runtime.Invalid { why: "cannot create diff workspace" } }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let out = "$temp/changes.json"
+    if !compute_changes(home, store, config, out) { fail runtime.Invalid { why: "cannot compute changes: ${words[0]}" } }
+    let text = read_text_bounded_optional(out, MAX_METADATA_BYTES) ?? "[]"
+    let root = std.json.decode<std.json.Value>(text) ?? fail runtime.Invalid { why: "invalid changes output" }
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let path = jstr(item, "Path", "")
+                let kind = ji64(item, "Kind")
+                let letter = if kind == 1 { "A" } else if kind == 2 { "D" } else { "C" }
+                line("$letter $path")?
+            }
+        },
+        _ => (),
+    }
+    0u8
+}
+
+fn cmd_ps(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    for token in words {
+        if token != "-a" && token != "--all" { fail runtime.Invalid { why: USAGE } }
+    }
+    print_ps(required_home()?)?
+    0u8
+}
+
+fn cmd_logs(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    if words.len() >= 1 && words[0] == "prune" {
+        let dry_run = false
+        for i in 1..words.len() {
+            if words[i] == "--dry-run" || words[i] == "-n" { dry_run = true; continue }
+            fail runtime.Invalid { why: USAGE }
+        }
+        let home = required_home()?
+        for name in list_containers(home)? {
+            let dir = container_path(home, name)
+            for entry in std.sys.Fs.list(dir) ?? [] {
+                let suffix = std.text.strip_prefix(entry.name, "output.log.") ?? continue
+                let index = std.text.parse_u64(suffix) ?? continue
+                if index == 0 || index > 1000 || suffix != "$index" { continue }
+                let backup = "$dir/${entry.name}"
+                let st = std.sys.Fs.lstat(backup) ?? continue
+                if !(st.kind is .File) { continue }
+                if !dry_run { std.sys.Fs.remove(backup)? }
+                line(backup)?
+            }
+        }
+        return 0u8
+    }
+    let follow = false
+    let name = ""
+    for token in words {
+        if token == "-f" || token == "--follow" { follow = true; continue }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        if name != "" { fail runtime.Invalid { why: USAGE } }
+        name = token.clone()
+    }
+    if name == "" { fail runtime.Invalid { why: USAGE } }
+    print_logs(required_home()?, name, follow)?
+    0u8
+}
+
+
+
+fn cmd_attach(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed }
+{
+    if words.len() != 1 { fail runtime.Invalid { why: USAGE } }
+    attach_container(required_home()?, words[0])?
+}
+
+fn cmd_exec(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.os.Errno, std.sys.IoError, std.Malformed }
+{
+    let home = required_home()?
+    let extra_env: Vec<str> = []
+    let workdir = ""
+    let name = ""
+    let command: Vec<str> = []
+    let use_tty = false
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if name != "" {
+            if token == "--" && command.len() == 0 { i += 1; continue }
+            command.push(token.clone())
+            i += 1
+            continue
+        }
+        if token == "--" { i += 1; continue }
+        if token == "-i" || token == "--interactive" { i += 1; continue }
+        if token == "-t" || token == "--tty" { use_tty = true; i += 1; continue }
+        if token == "-it" || token == "-ti" { use_tty = true; i += 1; continue }
+        if token == "-e" || token == "--env" || token == "-w" || token == "--workdir" {
+            if i + 1 >= words.len() { fail runtime.Invalid { why: "missing value for $token" } }
+            let value = words[i + 1]
+            if token == "-e" || token == "--env" {
+                push_env(mut extra_env, value)
+            } else { workdir = value.clone() }
+            i += 2
+            continue
+        }
+        if token.starts_with("--env=") {
+            push_env(mut extra_env, token[6..token.len()].clone())
+            i += 1
+            continue
+        }
+        if token.starts_with("--workdir=") { workdir = token[10..token.len()].clone(); i += 1; continue }
+        if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+        name = token.clone()
+        i += 1
+    }
+    if name == "" || command.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    let dir = existing_container_dir(home, name)?
+    let config = read_config(dir)?
+    let state = read_live_state(home, dir) ?? read_state(dir)?
+    let target = running_process(state, name)?
+    let cwd = if workdir != "" { workdir.clone() } else { config.cwd.clone() }
+    let base_env = runtime.ensure_path(config.env)
+    let env = runtime.merge_env(base_env, extra_env)
+    let user = runtime.UserIds { uid: config.uid, gid: config.gid }
+    let cgroup = if has_config_limits(config) { cgroup_path(name) } else { "" }
+    if use_tty {
+        let (master, slave, _path) = runtime.open_pty()?
+        let raw = runtime.enter_raw(0)
+        let helper = runtime.exec_in_io(target, container_ready_file(dir), cwd, command, env, user, cgroup, -1, -1, slave)?
+        let _ = runtime.Linux.close(slave)
+        let code = runtime.proxy_tty(master, 0, 1, helper, "", true)
+        runtime.restore_raw(0, raw)
+        return u8_status(code)
+    }
+    let code = runtime.exec_in(target, container_ready_file(dir), cwd, command, env, user, cgroup)?
+    u8_status(code)
+}
+
+fn cmd_volume(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, runtime.Linux }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let home = required_home()?
+    if words.len() == 0 || words[0] == "ls" || words[0] == "list" {
+        if words.len() > 1 { fail runtime.Invalid { why: USAGE } }
+        for name in list_volumes(home)? { line(name)? }
+        return 0u8
+    }
+    if words[0] == "create" {
+        if words.len() != 2 { fail runtime.Invalid { why: USAGE } }
+        let name = words[1].clone()
+        ensure_volume(home, name, runtime.Linux.uid() == 0, 0, 0)?
+        line(name)?
+        return 0u8
+    }
+    if words[0] == "rm" || words[0] == "remove" {
+        if words.len() < 2 { fail runtime.Invalid { why: USAGE } }
+        for i in 1..words.len() {
+            remove_volume(home, words[i], false)?
+            line(words[i])?
+        }
+        return 0u8
+    }
+    if words[0] == "inspect" {
+        if words.len() != 2 { fail runtime.Invalid { why: USAGE } }
+        let name = words[1].clone()
+        validate_volume_name(name)?
+        if !(std.sys.Fs.exists(volume_path(home, name)) ?? false) {
+            fail runtime.Invalid { why: "no such volume: $name" }
+        }
+        line(volume_json(home, name))?
+        return 0u8
+    }
+    fail runtime.Invalid { why: USAGE }
+}
+
+fn cmd_inspect(words: Vec<str>, home: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, runtime.Linux, std.sys.SleepSys, std.sys.Clock }
+    fails { runtime.Invalid, std.sys.IoError, std.Malformed, oci.Invalid }
+{
+    if words.len() != 1 { fail runtime.Invalid { why: USAGE } }
+    let name = words[0]
+    if (std.sys.Fs.exists("$home/containers/$name/config.json") ?? false) {
+        print_inspect(home, name)?
+        return 0u8
+    }
+    line(bpack.inspect(required_store()?, bpack.image_name(name)?)?)?
+    0u8
+}
+
+fn build_args(words: Vec<str>) -> bpack.Build needs { std.sys.Env } fails { oci.Invalid } {
+    let job = bpack.Build {}
+    job.authfile = std.sys.Env.var("REGISTRY_AUTH_FILE") ?? ""
+    let i: u64 = 0
+    while i < words.len() {
+        let token = words[i]
+        if !token.starts_with("-") {
+            if job.context != "" { fail oci.Invalid { why: USAGE } }
+            job.context = token.clone()
+            i += 1
+            continue
+        }
+        if token == "--pull" { job.pull = true; i += 1; continue }
+        if token == "--no-cache" { job.nocache = true; i += 1; continue }
+        if token == "--native" { job.native = true; i += 1; continue }
+        if token == "-t" || token == "--tag" || token == "-f" || token == "--file" ||
+            token == "--target" || token == "--build-arg" || token == "--platform" ||
+            token == "--authfile" || token == "--label" || token == "-o" || token == "--output" {
+            if i + 1 >= words.len() { fail oci.Invalid { why: "missing value for $token" } }
+            let value = words[i + 1]
+            if token == "-t" || token == "--tag" {
+                if job.tag != "" { fail oci.Invalid { why: "only one -t is supported" } }
+                job.tag = bpack.image_name(value)?
+            } else if token == "-f" || token == "--file" { job.file = value.clone() }
+            else if token == "--target" { job.target = value.clone() }
+            else if token == "--build-arg" { job.args.push(value.clone()) }
+            else if token == "--label" { job.labels.push(value.clone()) }
+            else if token == "--authfile" { job.authfile = value.clone() }
+            else if token == "--platform" {
+                job.arch = std.text.strip_prefix(value, "linux/") ?? fail oci.Invalid { why: "expected linux/amd64 or linux/arm64" }
+            } else if token == "-o" || token == "--output" {
+                job.destination = std.text.strip_prefix(value, "type=oci,dest=") ?? fail oci.Invalid { why: "expected type=oci,dest=FILE" }
+            }
+            i += 2;
+            continue
+        }
+        fail oci.Invalid { why: "unknown build option: $token" }
+    }
+    if job.context == "" { fail oci.Invalid { why: USAGE } }
+    job.store = required_store()?
+    job
+}
+
+
+
+fn cmd_deploy(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, runtime.Linux, std.sys.SleepSys }
+    fails { oci.Invalid, runtime.Invalid, std.Malformed, std.sys.IoError }
+{
+    let home = required_home()?
+    if words.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    if words[0] == "apply" {
+        let file = ""
+        let i: u64 = 1
+        while i < words.len() {
+            let token = words[i]
+            if token == "-f" || token == "--file" {
+                if i + 1 >= words.len() { fail runtime.Invalid { why: "missing value for $token" } }
+                file = words[i + 1].clone()
+                i += 2
+                continue
+            }
+            if token.starts_with("-f=") { file = token[3..token.len()].clone(); i += 1; continue }
+            if token.starts_with("--file=") { file = token[7..token.len()].clone(); i += 1; continue }
+            fail runtime.Invalid { why: USAGE }
+        }
+        if file == "" { fail runtime.Invalid { why: USAGE } }
+        let state = deploy_apply(home, required_store()?, file)?
+        line("deployed ${state.name} revision ${state.revision}")?
+        return 0u8
+    }
+    if words[0] == "status" {
+        if words.len() > 2 { fail runtime.Invalid { why: USAGE } }
+        if words.len() == 2 {
+            validate_container_name(words[1])?
+            let state = read_deploy_state(home, words[1]) ?? fail runtime.Invalid { why: "no such app: ${words[1]}" }
+            line("${std.json.encode(state)}")?
+            return 0u8
+        }
+        let root = apps_root(home)
+        if std.sys.Fs.exists(root) ?? false {
+            for entry in std.sys.Fs.list(root)? {
+                if !entry.name.ends_with(".json") { continue }
+                let app = entry.name[0..entry.name.len() - 5].clone()
+                if read_deploy_state(home, app) is .Some(state) { line("${std.json.encode(state)}")? }
+            }
+        }
+        return 0u8
+    }
+    if words[0] == "list" {
+        if words.len() != 1 { fail runtime.Invalid { why: USAGE } }
+        print_deploy_list(home)?
+        return 0u8
+    }
+    if words[0] == "rm" || words[0] == "remove" {
+        if words.len() != 2 { fail runtime.Invalid { why: USAGE } }
+        deploy_remove(home, words[1])?
+        line(words[1])?
+        return 0u8
+    }
+    fail runtime.Invalid { why: USAGE }
+}
+
+fn cmd_network(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux, std.sys.SleepSys }
+    fails { runtime.Invalid, std.sys.IoError, oci.Invalid, std.Malformed }
+{
+    let home = required_home()?
+    if words.len() == 0 { fail runtime.Invalid { why: USAGE } }
+    if words[0] == "cleanup" {
+        if words.len() != 1 { fail runtime.Invalid { why: USAGE } }
+        cleanup_all(home)?
+        return 0u8
+    }
+    if words[0] == "nft-selftest" {
+        if words.len() != 1 { fail runtime.Invalid { why: USAGE } }
+        if !nft_selftest() { fail runtime.Invalid { why: "nftables netlink selftest failed" } }
+        line("ok: nftables netlink mutation")?
+        return 0u8
+    }
+    if words[0] == "create" {
+        let driver = "bridge"
+        let subnet = ""
+        let gateway = ""
+        let labels: Map<str, str> = Map.new()
+        let name = ""
+        let i: u64 = 1
+        while i < words.len() {
+            let token = words[i]
+            if token == "--driver" || token == "-d" || token == "--subnet" || token == "--gateway" || token == "--label" || token == "-l" {
+                if i + 1 >= words.len() { fail runtime.Invalid { why: "missing value for $token" } }
+                let value = words[i + 1]
+                if token == "--driver" || token == "-d" { driver = value.clone() }
+                else if token == "--subnet" { subnet = value.clone() }
+                else if token == "--gateway" { gateway = value.clone() }
+                else { push_label(mut labels, value)? }
+                i += 2
+                continue
+            }
+            if token.starts_with("--driver=") { driver = token[9..token.len()].clone(); i += 1; continue }
+            if token.starts_with("--subnet=") { subnet = token[9..token.len()].clone(); i += 1; continue }
+            if token.starts_with("--gateway=") { gateway = token[10..token.len()].clone(); i += 1; continue }
+            if token.starts_with("--label=") { push_label(mut labels, token[8..token.len()].clone())?; i += 1; continue }
+            if token.starts_with("-") { fail runtime.Invalid { why: USAGE } }
+            if name != "" { fail runtime.Invalid { why: USAGE } }
+            name = token.clone()
+            i += 1
+        }
+        if name == "" { fail runtime.Invalid { why: USAGE } }
+        let cfg = NetworkConfig { name: name.clone(), id: network_id(name), driver: driver.clone(), subnet, gateway, labels }
+        create_network(home, cfg)?
+        line(network_id(name))?
+        return 0u8
+    }
+    if words[0] == "ls" || words[0] == "list" {
+        line("NAME\tDRIVER")?
+        for net in list_network_configs(home)? { line("${net.name}\t${net.driver}")? }
+        return 0u8
+    }
+    if words[0] == "inspect" {
+        if words.len() != 2 { fail runtime.Invalid { why: USAGE } }
+        let net = find_network(home, words[1]) ?? fail runtime.Invalid { why: "no such network: ${words[1]}" }
+        line("${std.json.encode(net)}")?
+        return 0u8
+    }
+    if words[0] == "rm" || words[0] == "remove" {
+        if words.len() < 2 { fail runtime.Invalid { why: USAGE } }
+        for i in 1..words.len() {
+            let net = find_network(home, words[i]) ?? fail runtime.Invalid { why: "no such network: ${words[i]}" }
+            remove_network(home, words[i], false)?
+            cleanup_network_bridge(home, net)
+            line(words[i])?
+        }
+        return 0u8
+    }
+    if words[0] == "connect" {
+        if words.len() != 3 { fail runtime.Invalid { why: USAGE } }
+        connect_network(home, words[1], words[2])?
+        return 0u8
+    }
+    if words[0] == "disconnect" {
+        if words.len() != 3 { fail runtime.Invalid { why: USAGE } }
+        disconnect_network(home, words[1], words[2])?
+        return 0u8
+    }
+    fail runtime.Invalid { why: USAGE }
+}
+
+fn cmd_build(words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let job = build_args(words)?
+    let local = job.destination == ""
+    let receipt = bpack.build(move job)?
+    if local { std.sys.Stdio.eprintln("OCI layout: ${receipt.location}") } else { std.sys.Stdio.eprintln("wrote: ${receipt.location}") }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, bpack.LinuxAttrs, bpack.LinuxBuild, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, bpack.DNS, bpack.RegistryDNS, runtime.Linux, std.sys.SleepSys } {
+        std.sys.Process.ignore_sigpipe()
+        let words = std.os.args()
+        let cmd = if words.len() == 0 { "" } else { words[0].clone() }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0u8
+        }
+        if cmd == "--version" || cmd == "version" {
+            std.sys.Stdio.eprintln("husk 0.1.0")
+            return 0u8
+        }
+        try {
+            let rest = words.slice(1, words.len())
+            if cmd == "run" {
+                cmd_run(rest)?
+            } else if cmd == "create" {
+                cmd_create(rest)?
+            } else if cmd == "start" {
+                cmd_start(rest)?
+            } else if cmd == "stop" {
+                cmd_stop(rest)?
+            } else if cmd == "kill" {
+                cmd_kill(rest)?
+            } else if cmd == "restart" {
+                cmd_restart(rest)?
+            } else if cmd == "events" {
+                cmd_events(rest)?
+            } else if cmd == "push" {
+                cmd_push(rest)?
+            } else if cmd == "pull" {
+                cmd_pull(rest)?
+            } else if cmd == "login" {
+                cmd_login(rest)?
+            } else if cmd == "logout" {
+                cmd_logout(rest)?
+            } else if cmd == "search" {
+                cmd_search(rest)?
+            } else if cmd == "pause" {
+                cmd_pause(rest)?
+            } else if cmd == "unpause" {
+                cmd_unpause(rest)?
+            } else if cmd == "rename" {
+                cmd_rename(rest)?
+            } else if cmd == "stats" {
+                cmd_stats(rest)?
+            } else if cmd == "top" {
+                cmd_top(rest)?
+            } else if cmd == "save" {
+                cmd_save(rest)?
+            } else if cmd == "load" {
+                cmd_load(rest)?
+            } else if cmd == "cp" {
+                cmd_cp(rest)?
+            } else if cmd == "diff" {
+                cmd_diff(rest)?
+            } else if cmd == "commit" {
+                cmd_commit(rest)?
+            } else if cmd == "export" {
+                cmd_export(rest)?
+            } else if cmd == "import" {
+                cmd_import(rest)?
+            } else if cmd == "rm" {
+                cmd_rm(rest)?
+            } else if cmd == "ps" {
+                cmd_ps(rest)?
+            } else if cmd == "logs" {
+                cmd_logs(rest)?
+            } else if cmd == "exec" {
+                cmd_exec(rest)?
+            } else if cmd == "attach" {
+                cmd_attach(rest)?
+            } else if cmd == "inspect" {
+                cmd_inspect(rest, required_home()?)?
+            } else if cmd == "volume" {
+                cmd_volume(rest)?
+            } else if cmd == "volumes" && rest.len() == 0 {
+                cmd_volume([])?
+            } else if cmd == "network" {
+                cmd_network(rest)?
+            } else if cmd == "deploy" {
+                cmd_deploy(rest)?
+            } else if cmd == "proxy" {
+                cmd_proxy(rest)?
+            } else if cmd == "daemon" {
+                cmd_daemon(rest)?
+            } else if cmd == "build" || cmd == "bud" {
+                cmd_build(rest)?
+            } else if cmd == "images" && rest.len() == 0 {
+                for name in bpack.images(required_store()?)? { line(name)? }
+                0u8
+            } else if cmd == "tag" && rest.len() == 2 {
+                bpack.tag(required_store()?, bpack.image_name(rest[0])?, bpack.image_name(rest[1])?)?
+                0u8
+            } else if cmd == "rmi" && rest.len() >= 1 {
+                let store = required_store()?
+                for name in rest { bpack.remove_image(store, bpack.image_name(name)?)? }
+                0u8
+            } else if cmd == "prune" && (rest.len() == 0 || (rest.len() == 1 && rest[0] == "--dry-run")) {
+                for path in bpack.prune(required_store()?, rest.len() == 1)? { line(path)? }
+                0u8
+            } else {
+                fail oci.Invalid { why: USAGE }
+            }
+        } catch {
+            oci.Invalid { why } => { std.sys.Stdio.eprintln(why); 2u8 },
+            runtime.Invalid { why } => { std.sys.Stdio.eprintln(why); 2u8 },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("husk: system call failed: errno $code"); 1u8 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("husk: invalid string argument"); 2u8 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: $kind"); 1u8 },
+        }
+    }
+}

@@ -1,0 +1,709 @@
+namespace husk
+
+// BuildKit client-side filesync over the reversed h2c session connection.
+// The session connection is handled in its own daemon child process and
+// exposes a tiny local control socket to the Solve handler process; requests
+// are serialized and use the `moby.filesync.v1.FileSync/DiffCopy` gRPC method
+// with fsutil Packet messages.
+
+@derive(std.Json)
+struct SessionSyncRequest {
+    pub kind: str = "filesync"
+    pub name: str = ""
+    pub dest: str = ""
+    pub url_path: str = ""
+}
+
+struct SyncStat {
+    path: str = ""
+    mode: u32 = 0
+    linkname: str = ""
+}
+
+struct SyncState {
+    dest: str = ""
+    stream: u32 = 0
+    deadline: u64 = 0
+    stat_index: u64 = 0
+    remaining: u64 = 0
+    stat_done: bool = false
+    fin_sent: bool = false
+    server_fin: bool = false
+    paths: Map<str, str> = Map.new()
+    modes: Map<str, u32> = Map.new()
+    fds: Map<str, i32> = Map.new()
+    seen: Set<str> = Set.new()
+    received: u64 = 0
+}
+
+const BK_MAX_PACKET: u64 = 16777216
+const BK_MAX_CONTEXT: u64 = 2147483648
+
+fn bk_packet_length(bytes: [u8]) -> u64 fails { runtime.Invalid } {
+    if bytes.len() < 5 || bytes[0] != 0 { fail runtime.Invalid { why: "invalid or compressed BuildKit packet" } }
+    let len = (bytes[1].to_u64() << 24) | (bytes[2].to_u64() << 16) |
+        (bytes[3].to_u64() << 8) | bytes[4].to_u64()
+    if len > BK_MAX_PACKET { fail runtime.Invalid { why: "BuildKit packet exceeds size limit" } }
+    len
+}
+
+fn bk_scoped_session(scope: str, session: str) -> str {
+    oci.digest("$scope:$session")
+}
+
+pub fn buildkit_session_socket_path(session: str) -> str {
+    let hash = oci.digest("husk-buildkit-session:$session")
+    "/tmp/husk-bk-$hash/control.sock"
+}
+
+fn bk_control_peer(fd: i32) -> bool needs { runtime.Linux, std.os.Libc } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    let len = std.os.SockLen { len: 128 }
+    // Linux SOL_SOCKET / SO_PEERCRED: struct ucred { pid, uid, gid }.
+    let _ = std.os.Libc.getsockopt(fd, 1, 17, mut value, mut len) ?? return false
+    len.len == 12 && value.load_u32_le(4) == runtime.Linux.uid()
+}
+
+fn bk_pb_next(data: [u8], at: u64, what: str) -> (u64, u64, [u8], u64, u64) fails { runtime.Invalid } {
+    let (tag, next) = pb_read_varint(data, at)?
+    let field = tag >> 3
+    let wire = tag & 7
+    if wire == 2 {
+        let (len, start) = pb_read_varint(data, next)?
+        if len > data.len() - start { fail runtime.Invalid { why: "truncated BuildKit $what" } }
+        return (field, wire, data[start..start + len], start + len, 0)
+    }
+    if wire == 0 {
+        let (value, end) = pb_read_varint(data, next)?
+        return (field, wire, data[0..0], end, value)
+    }
+    if wire == 1 {
+        if data.len() - next < 8 { fail runtime.Invalid { why: "truncated BuildKit $what" } }
+        return (field, wire, data[0..0], next + 8, 0)
+    }
+    if wire == 5 {
+        if data.len() - next < 4 { fail runtime.Invalid { why: "truncated BuildKit $what" } }
+        return (field, wire, data[0..0], next + 4, 0)
+    }
+    fail runtime.Invalid { why: "unsupported BuildKit protobuf wire type $wire" }
+}
+
+fn bk_parse_stat(data: [u8]) -> SyncStat fails { runtime.Invalid } {
+    let st = SyncStat {}
+    let at: u64 = 0
+    while at < data.len() {
+        let (field, wire, bytes, next, value) = bk_pb_next(data, at, "fsync stat")?
+        at = next
+        if wire == 2 {
+            if field == 1 { st.path = pb_utf8(bytes)? }
+            else if field == 7 { st.linkname = pb_utf8(bytes)? }
+        } else if wire == 0 {
+            if field == 2 { st.mode = value.to_u32() }
+        }
+    }
+    st
+}
+
+fn bk_safe_rel(raw: str) -> Option<str> {
+    if raw.len() > 4095 { return .None }
+    let rel = member_rel(raw) ?? return .None
+    if rel == "" { return .None }
+    for part in rel.split("/") {
+        if part.len() > 255 { return .None }
+    }
+    .Some(rel)
+}
+
+fn bk_mode_kind(mode: u32) -> u32 {
+    mode & 0x8f280000
+}
+
+fn bk_unix_mode(mode: u32) -> u32 {
+    mode & 0o777
+}
+
+fn bk_chmod(path: str, mode: u32) needs { runtime.Linux } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? return
+        let _ = runtime.Linux.chmod_path(cpath, mode) ?? 0
+    }
+}
+
+fn bk_grpc_envelope(packet: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte(0)
+    out.push_byte(((packet.len() >> 24) & 255).to_u8())
+    out.push_byte(((packet.len() >> 16) & 255).to_u8())
+    out.push_byte(((packet.len() >> 8) & 255).to_u8())
+    out.push_byte((packet.len() & 255).to_u8())
+    out.push_bytes(packet)
+    out
+}
+
+fn bk_send_sync_message(mut sock: http.H2Socket, stream: u32, packet: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { runtime.Invalid }
+{
+    let framed = bk_grpc_envelope(packet)
+    let ok = try {
+        sock.send_data(stream, framed.view_of(), false)?
+        sock.flush(deadline)?
+        true
+    } catch { err => { let _ = err; false } }
+    if !ok { fail runtime.Invalid { why: "cannot send filesync control packet" } }
+}
+
+fn bk_send_req(mut sock: http.H2Socket, stream: u32, id: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { runtime.Invalid }
+{
+    let packet: Vec<u8> = []
+    pb_write_varint(mut packet, (1 << 3) | 0)
+    pb_write_varint(mut packet, 1)
+    pb_write_varint(mut packet, (3 << 3) | 0)
+    pb_write_varint(mut packet, id)
+    bk_send_sync_message(mut sock, stream, packet.view_of(), deadline)?
+}
+
+fn bk_send_fin(mut sock: http.H2Socket, stream: u32, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { runtime.Invalid }
+{
+    let packet: Vec<u8> = []
+    pb_write_varint(mut packet, (1 << 3) | 0)
+    pb_write_varint(mut packet, 3)
+    bk_send_sync_message(mut sock, stream, packet.view_of(), deadline)?
+}
+
+fn bk_maybe_finish(mut state: SyncState, mut sock: http.H2Socket)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { runtime.Invalid }
+{
+    if state.stat_done && state.remaining == 0 && !state.fin_sent {
+        bk_send_fin(mut sock, state.stream, state.deadline)?
+        state.fin_sent = true
+    }
+}
+
+fn bk_process_sync_packet(mut sock: http.H2Socket, mut state: SyncState, data: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, runtime.Linux, std.os.Libc }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    let ptype: u64 = 0
+    let has_stat = false
+    let stat = SyncStat {}
+    let id: u64 = 0
+    let payload: [u8] = data[0..0]
+    let at: u64 = 0
+    while at < data.len() {
+        let (field, wire, bytes, next, value) = bk_pb_next(data, at, "fsync packet")?
+        at = next
+        if wire == 0 {
+            if field == 1 { ptype = value }
+            else if field == 3 { id = value }
+        } else if wire == 2 {
+            if field == 2 {
+                has_stat = true
+                stat = bk_parse_stat(bytes)?
+            } else if field == 4 { payload = bytes }
+        }
+    }
+    if ptype == 0 {
+        if !has_stat {
+            state.stat_done = true
+            bk_maybe_finish(mut state, mut sock)?
+            return
+        }
+        if state.stat_done || state.stat_index >= 200000 { fail runtime.Invalid { why: "unexpected or excessive filesync entries" } }
+        let index = state.stat_index
+        state.stat_index += 1
+        let rel = bk_safe_rel(stat.path) ?? {
+            if stat.path == "." || stat.path == "" || stat.path == "./" { return }
+            fail runtime.Invalid { why: "unsafe filesync path: ${stat.path}" }
+            return
+        }
+        if state.seen.contains(rel) { fail runtime.Invalid { why: "duplicate filesync entry: $rel" } }
+        let _ = state.seen.insert(rel.clone())
+        check_parent_chain(state.dest, rel, true)?
+        let dst = "${state.dest}/$rel"
+        let kind = bk_mode_kind(stat.mode)
+        if kind == 0 {
+            let key = "${index}"
+            state.paths.insert(key.clone(), dst)
+            state.modes.insert(key.clone(), bk_unix_mode(stat.mode))
+            state.remaining += 1
+            bk_send_req(mut sock, state.stream, index, state.deadline)?
+        } else if (stat.mode & 0x80000000) != 0 {
+            if rootfs_present(dst) {
+                if !(std.sys.Fs.lstat(dst)?.kind is .Dir) { fail runtime.Invalid { why: "invalid filesync directory: $rel" } }
+            } else {
+                std.sys.Fs.create_dir_mode(dst, 448)?
+            }
+            bk_chmod(dst, bk_unix_mode(stat.mode) | 448)
+        } else if (stat.mode & 0x08000000) != 0 {
+            if stat.linkname == "" { fail runtime.Invalid { why: "filesync symlink without target: $rel" } }
+            std.sys.Fs.symlink(stat.linkname, dst)?
+        } else {
+            fail runtime.Invalid { why: "unsupported filesync entry type: $rel" }
+        }
+        return
+    }
+    if ptype == 1 {
+        return
+    }
+    if ptype == 2 {
+        if payload.len() > BK_MAX_CONTEXT - state.received { fail runtime.Invalid { why: "filesync exceeds context size limit" } }
+        state.received += payload.len()
+        let key = "${id}"
+        let path = state.paths.get(key) ?? fail runtime.Invalid { why: "filesync data for unknown file id $id" }
+        let existing = state.fds.get(key) ?? -1
+        let fd = if existing >= 0 { existing } else {
+            if state.fds.len() >= 256 { fail runtime.Invalid { why: "too many open filesync files" } }
+            let raw = try {
+                std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), 384)?
+            } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+            let opened = std.os.into_raw(move raw)
+            state.fds.insert(key.clone(), opened)
+            opened
+        }
+        if payload.len() == 0 {
+            let _ = runtime.Linux.close(fd)
+            let _ = state.fds.remove(key.clone())
+            let mode = state.modes.remove(key.clone()) ?? 420
+            bk_chmod(path, mode)
+            let _ = state.paths.remove(key)
+            if state.remaining > 0 { state.remaining -= 1 }
+            bk_maybe_finish(mut state, mut sock)?
+            return
+        }
+        if !runtime.write_all_fd(fd, payload) {
+            fail runtime.Invalid { why: "cannot write filesync file: $path" }
+        }
+        return
+    }
+    if ptype == 3 {
+        state.server_fin = true
+        return
+    }
+    if ptype == 4 {
+        let why = std.text.from_utf8_slice(payload) ?? "sender error"
+        fail runtime.Invalid { why: "filesync sender error: $why" }
+    }
+}
+
+fn bk_validate_sync_name(name: str) -> bool {
+    if name == "" || name.len() > 256 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c >= 127 || c == ':' { return false }
+    }
+    true
+}
+
+fn bk_filesync_receive(mut sock: http.H2Socket, name: str, dest: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, runtime.Linux, std.os.Libc }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    if !bk_validate_sync_name(name) { fail runtime.Invalid { why: "invalid filesync directory name" } }
+    if dest == "" || !dest.starts_with("/") { fail runtime.Invalid { why: "invalid filesync destination" } }
+    std.sys.Fs.make_dir_all(dest)?
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", "/moby.filesync.v1.FileSync/DiffCopy"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+        http.H2Field.new("dir-name", name),
+    ]
+    let stream = try {
+        sock.open_stream(headers, false)?
+    } catch { err => { let _ = err; fail runtime.Invalid { why: "cannot open filesync stream" } } }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 300_000)
+    let flushed = try { sock.flush(deadline)?; true } catch { err => { let _ = err; false } }
+    if !flushed { fail runtime.Invalid { why: "cannot flush filesync request headers" } }
+    let state = SyncState { dest: dest.clone(), stream, deadline }
+    defer {
+        for key in state.fds.keys_view() {
+            let fd = state.fds.get(key) ?? -1
+            if fd >= 0 { let _ = runtime.Linux.close(fd) }
+        }
+    }
+    let pending: Vec<u8> = []
+    let stream_done = false
+    while !stream_done {
+        let polled = try {
+            sock.poll_stream(deadline)?
+        } catch { err => { let _ = err; fail runtime.Invalid { why: "filesync receive failed" } } }
+        match polled {
+            http.H2Poll.Event(event) => {
+                match move event {
+                    http.H2StreamEvent.Data { stream: sid, bytes, end_stream } => {
+                        if sid == stream {
+                            pending.push_bytes(bytes)
+                            let _ = try { sock.release_stream_capacity(stream, bytes.len())?; true } catch { http.H2Error { .. } => false }
+                            let consumed: u64 = 0
+                            while pending.len() - consumed >= 5 {
+                                let start = consumed + 5
+                                let len = bk_packet_length(pending.view_of()[consumed..start])?
+                                if pending.len() - start < len { break }
+                                let payload = pending.view_of()[start..start + len]
+                                bk_process_sync_packet(mut sock, mut state, payload)?
+                                consumed = start + len
+                            }
+                            if consumed > 0 { pending = pending.slice(consumed, pending.len()) }
+                            if end_stream { stream_done = true }
+                        }
+                    },
+                    http.H2StreamEvent.Headers { stream: sid, headers, end_stream } => {
+                        if sid == stream && end_stream {
+                            let status = http.h2_text(headers, "grpc-status") ?? ""
+                            if status != "" && status != "0" {
+                                fail runtime.Invalid { why: "filesync failed with grpc-status $status" }
+                            }
+                            stream_done = true
+                        }
+                    },
+                    http.H2StreamEvent.Trailers { stream: sid, trailers } => {
+                        if sid == stream {
+                            let status = http.h2_text(trailers, "grpc-status") ?? ""
+                            if status != "" && status != "0" {
+                                let msg = http.h2_text(trailers, "grpc-message") ?? status.clone()
+                                fail runtime.Invalid { why: "filesync failed: $msg" }
+                            }
+                            stream_done = true
+                        }
+                    },
+                    http.H2StreamEvent.Informational { .. } => (),
+                    http.H2StreamEvent.Reset { stream: sid, .. } => {
+                        if sid == stream { fail runtime.Invalid { why: "filesync stream reset" } }
+                    },
+                    http.H2StreamEvent.GoAway { .. } => {
+                        fail runtime.Invalid { why: "filesync session went away" }
+                    },
+                }
+            },
+            http.H2Poll.Timeout => fail runtime.Invalid { why: "filesync timed out" },
+            http.H2Poll.Progress => (),
+            http.H2Poll.Eof => {
+                if state.server_fin { break } else { fail runtime.Invalid { why: "filesync stream closed early" } }
+            },
+        }
+    }
+    if pending.len() > 0 || state.remaining != 0 { fail runtime.Invalid { why: "incomplete filesync data" } }
+    if !state.server_fin { fail runtime.Invalid { why: "filesync did not finish" } }
+    if !state.stat_done { fail runtime.Invalid { why: "filesync stat stream incomplete" } }
+}
+
+fn bk_upload_receive(mut sock: http.H2Socket, url_path: str, dest: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, runtime.Linux, std.os.Libc }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    if !bk_validate_sync_name("upload") { fail runtime.Invalid { why: "invalid upload request" } }
+    if url_path == "" || !url_path.starts_with("/") || url_path.len() > 1024 {
+        fail runtime.Invalid { why: "invalid build upload path" }
+    }
+    for i in 0..url_path.len() {
+        let c = url_path.byte(i)
+        if c < 32 || c == 127 { fail runtime.Invalid { why: "invalid build upload path" } }
+    }
+    if dest == "" || !dest.starts_with("/") { fail runtime.Invalid { why: "invalid upload destination" } }
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "localhost"),
+        http.H2Field.new(":path", "/moby.upload.v1.Upload/Pull"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+        http.H2Field.new("urlpath", url_path),
+        http.H2Field.new("urlhost", "buildkit-session"),
+    ]
+    let stream = try {
+        sock.open_stream(headers, false)?
+    } catch { err => { let _ = err; fail runtime.Invalid { why: "cannot open build upload stream" } } }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 300_000)
+    let flushed = try { sock.flush(deadline)?; true } catch { err => { let _ = err; false } }
+    if !flushed { fail runtime.Invalid { why: "cannot flush build upload request headers" } }
+    let raw = try {
+        std.os.open(dest, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow(), 384)?
+    } catch { std.os.Errno { code } => fail std.sys.io_of(code, dest) }
+    let out_fd = std.os.into_raw(move raw)
+    defer { let _ = runtime.Linux.close(out_fd) }
+    let received: u64 = 0
+    let pending: Vec<u8> = []
+    let stream_done = false
+    while !stream_done {
+        let polled = try {
+            sock.poll_stream(deadline)?
+        } catch { err => { let _ = err; fail runtime.Invalid { why: "build upload receive failed" } } }
+        match polled {
+            http.H2Poll.Event(event) => {
+                match move event {
+                    http.H2StreamEvent.Data { stream: sid, bytes, end_stream } => {
+                        if sid == stream {
+                            pending.push_bytes(bytes)
+                            let _ = try { sock.release_stream_capacity(stream, bytes.len())?; true } catch { http.H2Error { .. } => false }
+                            let consumed: u64 = 0
+                            while pending.len() - consumed >= 5 {
+                                let start = consumed + 5
+                                let len = bk_packet_length(pending.view_of()[consumed..start])?
+                                if pending.len() - start < len { break }
+                                let payload = pending.view_of()[start..start + len]
+                                let at: u64 = 0
+                                while at < payload.len() {
+                                    let (field, wire, data, next, _value) = bk_pb_next(payload, at, "upload message")?
+                                    at = next
+                                    if field == 1 && wire == 2 {
+                                        if data.len() > BK_MAX_CONTEXT - received { fail runtime.Invalid { why: "build upload exceeds size limit" } }
+                                        received += data.len()
+                                        if !runtime.write_all_fd(out_fd, data) {
+                                            fail runtime.Invalid { why: "cannot write build context archive" }
+                                        }
+                                    }
+                                }
+                                consumed = start + len
+                            }
+                            if consumed > 0 { pending = pending.slice(consumed, pending.len()) }
+                            if end_stream { stream_done = true }
+                        }
+                    },
+                    http.H2StreamEvent.Headers { stream: sid, headers, end_stream } => {
+                        if sid == stream && end_stream {
+                            let status = http.h2_text(headers, "grpc-status") ?? ""
+                            if status != "" && status != "0" { fail runtime.Invalid { why: "build upload failed with grpc-status $status" } }
+                            stream_done = true
+                        }
+                    },
+                    http.H2StreamEvent.Trailers { stream: sid, trailers } => {
+                        if sid == stream {
+                            let status = http.h2_text(trailers, "grpc-status") ?? ""
+                            if status != "" && status != "0" {
+                                let msg = http.h2_text(trailers, "grpc-message") ?? status.clone()
+                                fail runtime.Invalid { why: "build upload failed: $msg" }
+                            }
+                            stream_done = true
+                        }
+                    },
+                    http.H2StreamEvent.Informational { .. } => (),
+                    http.H2StreamEvent.Reset { stream: sid, .. } => {
+                        if sid == stream { fail runtime.Invalid { why: "build upload stream reset" } }
+                    },
+                    http.H2StreamEvent.GoAway { .. } => fail runtime.Invalid { why: "build upload session went away" },
+                }
+            },
+            http.H2Poll.Timeout => fail runtime.Invalid { why: "build upload timed out" },
+            http.H2Poll.Progress => (),
+            http.H2Poll.Eof => {
+                if stream_done { break } else { fail runtime.Invalid { why: "build upload stream closed early" } }
+            },
+        }
+    }
+    if pending.len() > 0 { fail runtime.Invalid { why: "incomplete build upload packet" } }
+}
+
+fn bk_read_line(fd: i32, max: u64, timeout_ms: i32) -> Option<str> needs { runtime.Linux } {
+    let raw: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let (ready, _) = runtime.poll2(fd, 1, -1, 0, timeout_ms)
+        if !ready { return .None }
+        let n = try { runtime.Linux.read(fd, mut buf)? } catch { std.os.Errno { .. } => return .None }
+        if n <= 0 { return .None }
+        let count = if n > 4096 { 4096u64 } else { n.to_u64() }
+        let start = raw.len()
+        raw.push_bytes(buf[0..count])
+        if raw.len() > max { return .None }
+        let newline: i64 = -1
+        for i in start..raw.len() {
+            if raw[i] == '\n' { newline = i.to_i64(); break }
+        }
+        if newline >= 0 {
+            let text = try { std.text.from_utf8_slice(raw.view_of()[0..newline.to_u64()])? } catch { std.Malformed { .. } => return .None }
+            return .Some(text)
+        }
+    }
+}
+
+fn bk_write_line(fd: i32, text: str) needs { runtime.Linux } {
+    let _ = runtime.write_all_fd(fd, "$text\n")
+}
+
+fn bk_bind_control(path: str) -> i32 needs { runtime.Linux } fails { runtime.Invalid } {
+    if path.len() > 107 { fail runtime.Invalid { why: "buildkit session control path too long" } }
+    let fd = try { runtime.Linux.socket(1, 1 | runtime.SOCK_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => fail runtime.Invalid { why: "cannot create buildkit session control socket: errno $code" },
+    }
+    let addr = runtime.SockAddrUn { family: 1, path: [0; 108] }
+    for i in 0..path.len() { addr.path[i] = path.byte(i) }
+    let bound = try {
+        let _ = runtime.Linux.bind_un(fd, addr, (2 + path.len() + 1).to_u32())?
+        true
+    } catch { std.os.Errno { code } => { let _ = runtime.Linux.close(fd); fail runtime.Invalid { why: "cannot bind buildkit session control socket: errno $code" } } }
+    let _ = bound
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) ?? {
+            let _ = runtime.Linux.close(fd)
+            fail runtime.Invalid { why: "invalid buildkit session control path" }
+        }
+        let _ = runtime.Linux.chmod_path(cpath, 384) ?? {
+            let _ = runtime.Linux.close(fd)
+            fail runtime.Invalid { why: "cannot secure buildkit session control socket" }
+        }
+    }
+    let listened = try { let _ = runtime.Linux.listen(fd, 8)?; true } catch {
+        std.os.Errno { code } => { let _ = runtime.Linux.close(fd); fail runtime.Invalid { why: "cannot listen on buildkit session control socket: errno $code" } }
+    }
+    let _ = listened
+    fd
+}
+
+/// Serve one BuildKit session connection: establish the reversed HTTP/2 client
+/// and handle local filesync requests until the peer closes the session.
+pub fn buildkit_session_run(fd: i32, headers: Map<str, str>, session_scope: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.SleepSys, runtime.Linux, std.os.Libc }
+{
+    if !sock_write(fd, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") { return }
+    let h2fd = std.os.from_raw(fd)
+    let sock = try { http.H2Socket.adopt_client(move h2fd, http.H2Config.streaming(), "localhost")? } catch { err => { let _ = err; return } }
+    let session = headers.get("x-docker-expose-session-uuid") ?? ""
+    if session == "" {
+        let _ = try { sock.flush(http.read_deadline(std.sys.Clock.now(), 5000))?; true } catch {
+            err => { let _ = err; std.sys.Stdio.eprintln("husk: buildkit session flush failed"); false },
+        }
+        sock.close()
+        return
+    }
+    let control_path = buildkit_session_socket_path(bk_scoped_session(session_scope, session))
+    let private_dir = std.path.parent(control_path) ?? { sock.close(); return }
+    // Exclusive mkdir: a duplicate session cannot unlink a live listener.
+    std.sys.Fs.create_dir_mode(private_dir, 448) ?? { sock.close(); return }
+    defer { let _ = remove_tree_quiet(private_dir) }
+    let listen = try { bk_bind_control(control_path)? } catch {
+        runtime.Invalid { why } => {
+            std.sys.Stdio.eprintln("husk: buildkit session control unavailable: $why")
+            sock.close()
+            return
+        },
+    }
+    let _ = try { sock.flush(http.read_deadline(std.sys.Clock.now(), 5000))?; true } catch { err => { let _ = err; false } }
+    let running = true
+    while running {
+        let mask = runtime.poll_two(listen, fd, 100)
+        if mask == 0 { continue }
+        if (mask & 2) != 0 {
+            let deadline = http.read_deadline(std.sys.Clock.now(), 1)
+            let p = try { sock.poll_stream(deadline)? } catch {
+                http.FetchError.Short {} => break,
+                http.FetchError.Network { .. } => break,
+                http.FetchError.Cancelled {} => break,
+                http.H2Error { .. } => break,
+                err => { let _ = err; std.sys.Stdio.eprintln("husk: buildkit session poll failed"); break },
+            }
+            match p {
+                http.H2Poll.Eof => break,
+                http.H2Poll.Event(_) => (),
+                http.H2Poll.Timeout => (),
+                http.H2Poll.Progress => (),
+            }
+            if sock.draining() { break }
+        }
+        if (mask & 1) != 0 {
+            let peer = runtime.SockAddrUn { family: 1, path: [0; 108] }
+            let peer_len: u32 = 110
+            let accepted = try { runtime.Linux.accept4(listen, mut peer, mut peer_len, runtime.SOCK_CLOEXEC)? } catch {
+                std.os.Errno { .. } => -1,
+            }
+            if accepted >= 0 {
+                if !bk_control_peer(accepted) {
+                    let _ = runtime.Linux.close(accepted)
+                    continue
+                }
+                let line = bk_read_line(accepted, 65536, 5000) ?? ""
+                if line == "" {
+                    bk_write_line(accepted, "error empty buildkit filesync request")
+                    let _ = runtime.Linux.close(accepted)
+                    continue
+                }
+                let req = std.json.decode<SessionSyncRequest>(line) ?? SessionSyncRequest {}
+                if req.name == "" && req.dest == "" {
+                    bk_write_line(accepted, "error invalid buildkit filesync request")
+                    let _ = runtime.Linux.close(accepted)
+                    continue
+                }
+                let err = ""
+                let ok = try {
+                    if req.kind == "upload" {
+                        bk_upload_receive(mut sock, req.url_path, req.dest)?
+                    } else {
+                        bk_filesync_receive(mut sock, req.name, req.dest)?
+                    }
+                    true
+                } catch {
+                    runtime.Invalid { why } => { err = why.clone(); false },
+                    std.sys.IoError { kind, path } => { err = "$path: $kind"; false },
+                }
+                if ok { bk_write_line(accepted, "ok") } else { bk_write_line(accepted, "error $err") }
+                let _ = runtime.Linux.close(accepted)
+            }
+        }
+    }
+    let _ = runtime.Linux.close(listen)
+    sock.close()
+}
+
+fn bk_connect_control(path: str) -> i32 needs { runtime.Linux, std.os.Libc } {
+    if path.len() > 107 { return -1 }
+    let fd = try { runtime.Linux.socket(1, 1 | runtime.SOCK_CLOEXEC, 0)? } catch { std.os.Errno { .. } => return -1 }
+    let addr = runtime.SockAddrUn { family: 1, path: [0; 108] }
+    for i in 0..path.len() { addr.path[i] = path.byte(i) }
+    let connected = try {
+        let _ = runtime.Linux.connect_un(fd, addr, (2 + path.len() + 1).to_u32())?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !connected || !bk_control_peer(fd) {
+        let _ = runtime.Linux.close(fd)
+        return -1
+    }
+    fd
+}
+
+fn bk_control_call(session: str, request: str)
+    needs { runtime.Linux, std.sys.SleepSys, std.os.Libc }
+    fails { runtime.Invalid }
+{
+    let path = buildkit_session_socket_path(session)
+    let waited: u64 = 0
+    let conn = -1i32
+    while waited < 5_000_000 {
+        let fd = bk_connect_control(path)
+        if fd >= 0 { conn = fd; break }
+        let _ = std.sys.SleepSys.usleep(10_000)
+        waited += 10_000
+    }
+    if conn < 0 { fail runtime.Invalid { why: "BuildKit filesync session unavailable" } }
+    let sent = runtime.write_all_fd(conn, "${request}\n")
+    let reply = if sent { bk_read_line(conn, 65536, 310000) ?? "" } else { "" }
+    let _ = runtime.Linux.close(conn)
+    if !sent { fail runtime.Invalid { why: "cannot send filesync request to BuildKit session" } }
+    if reply == "ok" { return }
+    if reply == "" { fail runtime.Invalid { why: "BuildKit filesync session closed" } }
+    fail runtime.Invalid { why: std.text.strip_prefix(reply, "error ") ?? reply.clone() }
+}
+
+/// Ask the session process to copy one directory via filesync into dest.
+pub fn buildkit_session_sync(session: str, name: str, dest: str)
+    needs { runtime.Linux, std.sys.SleepSys, std.os.Libc }
+    fails { runtime.Invalid }
+{
+    let request = std.json.encode(SessionSyncRequest { name: name.clone(), dest: dest.clone() })
+    bk_control_call(session, request)?
+}
+
+/// Ask the session process to stream an upload-provider URL to a local file.
+pub fn buildkit_session_upload(session: str, url_path: str, dest: str)
+    needs { runtime.Linux, std.sys.SleepSys, std.os.Libc }
+    fails { runtime.Invalid }
+{
+    let request = std.json.encode(SessionSyncRequest { kind: "upload", url_path: url_path.clone(), dest: dest.clone() })
+    bk_control_call(session, request)?
+}

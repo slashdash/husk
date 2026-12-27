@@ -1,0 +1,665 @@
+namespace runtime
+
+// Minimal nftables netlink probe: list rules in an ip table/chain and match a
+// rule comment. iptables-nft stores -m comment --comment text as an nftables
+// comment expression, so this replaces per-rule `iptables -C` probes.
+
+const NFNL_SUBSYS_NFTABLES: u16 = 10
+const NFT_MSG_GETRULE: u16 = 7
+const NLMSG_DONE: u16 = 3
+const NLM_F_DUMP: u16 = 0x300
+const NFTA_RULE_TABLE: u16 = 1
+const NFTA_RULE_CHAIN: u16 = 2
+
+/// Build a GETRULE dump request (nfgenmsg + table/chain attrs).
+pub fn nft_getrule_message(family: u8, table: str, chain: str) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push(family)
+    payload.push(0)
+    push_u16(mut payload, 0)
+    payload.push_bytes(attr_str(NFTA_RULE_TABLE, table).view_of())
+    payload.push_bytes(attr_str(NFTA_RULE_CHAIN, chain).view_of())
+    nl_message((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETRULE, 0x1 | NLM_F_DUMP, payload.view_of(), [])
+}
+
+fn nft_bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if haystack.len() < needle.len() { return false }
+    for start in 0..haystack.len() - needle.len() + 1 {
+        let matched = for i in 0..needle.len() {
+            if haystack[start + i] != needle[i] { break false }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+/// Check whether a netlink message payload contains the comment bytes.
+pub fn nft_rule_message_has_comment(message: [u8], comment: str) -> bool {
+    nft_bytes_contains(message, comment)
+}
+
+/// Query the nftables rule dump for an ip table/chain comment. Returns false
+/// on missing table/chain, kernel errors, or timeout.
+pub fn nft_rule_comment_exists(family: u8, table: str, chain: str, comment: str) -> bool
+    needs { Linux, std.os.Libc }
+{
+    let fd = try { Linux.socket(16, 3 | SOCK_CLOEXEC, 12)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    defer { let _ = Linux.close(fd) }
+    let local = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let _ = try { Linux.bind(fd, local, 12)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    let msg = nft_getrule_message(family, table, chain)
+    let kernel = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let sent = try { Linux.sendto(fd, msg.view_of(), 0, kernel, 12)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    if sent != msg.len().to_i64() { return false }
+    let buf: [u8; 65536] = [0; 65536]
+    let attempts: u64 = 0
+    while attempts < 50 {
+        let fds: [PollFd; 1] = [PollFd { fd: fd, events: 1, revents: 0 }]
+        let ready = Linux.poll(mut fds, 1, 100) ?? 0
+        if ready <= 0 {
+            attempts += 1
+            continue
+        }
+        let from = NlAddr { family: 0, pad: 0, pid: 0, groups: 0 }
+        let flen: u32 = 12
+        let n = try { Linux.recvfrom(fd, mut buf, 0, mut from, mut flen)? } catch {
+            std.os.Errno { .. } => return false,
+        }
+        if n < 16 { attempts += 1; continue }
+        let len = if n > 65536 { 65536u64 } else { n.to_u64() }
+        let off: u64 = 0
+        while off + 16 <= len {
+            let mlen = read_u32(buf, off).to_u64()
+            if mlen < 16 || off + mlen > len { break }
+            let mtype = read_u16(buf, off + 4)
+            if mtype == NLMSG_ERROR {
+                let code = read_u32(buf, off + 16)
+                return code == 0
+            }
+            if mtype == NLMSG_DONE { return false }
+            if nft_rule_message_has_comment(buf[off + 16..off + mlen], comment) {
+                return true
+            }
+            off += (mlen + 3) & ~3
+        }
+    }
+    false
+}
+
+// ---- In-Blood nftables rule mutation (table `husk`) ----
+// A private `ip husk` table with four base chains replaces iptables-restore
+// for bridge NAT/forward and published-port rules when the host uses
+// iptables-nft. Messages use nf_tables netlink attributes with big-endian
+// numeric fields and one atomic batch per rule change.
+
+const NFT_MSG_NEWTABLE: u16 = 0
+const NFT_MSG_NEWCHAIN: u16 = 3
+const NFT_MSG_NEWRULE: u16 = 6
+const NFT_MSG_DELRULE: u16 = 8
+const NFNL_MSG_BATCH_BEGIN: u16 = 0x10
+const NFNL_MSG_BATCH_END: u16 = 0x11
+const NLM_F_APPEND: u16 = 0x800
+const NLA_F_NESTED: u16 = 0x8000
+const NFPROTO_IPV4: u8 = 2
+
+const NFT_TABLE: str = "husk"
+const CHAIN_POSTROUTING: str = "nat_postrouting"
+const CHAIN_PREROUTING: str = "nat_prerouting"
+const CHAIN_OUTPUT: str = "nat_output"
+const CHAIN_FORWARD: str = "filter_forward"
+
+fn push_u32_be(mut buf: Vec<u8>, value: u32) {
+    buf.push(((value >> 24) & 255).to_u8())
+    buf.push(((value >> 16) & 255).to_u8())
+    buf.push(((value >> 8) & 255).to_u8())
+    buf.push((value & 255).to_u8())
+}
+
+fn push_u64_be(mut buf: Vec<u8>, value: u64) {
+    for shift in 0..8u64 {
+        let b = (value >> (56 - shift * 8)) & 255
+        buf.push(b.to_u8())
+    }
+}
+
+fn attr_u32_be(kind: u16, value: u32) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_u32_be(mut payload, value)
+    attr(kind, payload.view_of())
+}
+
+fn attr_u64_be(kind: u16, value: u64) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    push_u64_be(mut payload, value)
+    attr(kind, payload.view_of())
+}
+
+fn nft_nfgen(family: u8) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push(family)
+    payload.push(0)
+    payload.push(0)
+    payload.push(0)
+    payload
+}
+
+fn nft_batch_gen() -> Vec<u8> {
+    let payload: Vec<u8> = [0, 0, 0, 10] // AF_UNSPEC, version 0, htons(NFNL_SUBSYS_NFTABLES)
+    payload
+}
+
+fn read_u64(buf: [u8], at: u64) -> u64 {
+    let hi = read_u32(buf, at).to_u64()
+    let lo = read_u32(buf, at + 4).to_u64()
+    (hi << 32) | lo
+}
+
+fn nft_sock() -> i32 needs { Linux, std.os.Libc } {
+    let fd = try { Linux.socket(16, 3 | SOCK_CLOEXEC, 12)? } catch {
+        std.os.Errno { .. } => return -1,
+    }
+    let local = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let _ = try { Linux.bind(fd, local, 12)?; true } catch {
+        std.os.Errno { .. } => {
+            let _ = Linux.close(fd)
+            return -1
+        },
+    }
+    fd
+}
+
+fn nft_send_once(fd: i32, message: Vec<u8>) -> u32 needs { Linux, std.os.Libc } {
+    let kernel = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let sent = try { Linux.sendto(fd, message.view_of(), 0, kernel, 12)? } catch {
+        std.os.Errno { .. } => return 0xffffffff,
+    }
+    if sent != message.len().to_i64() { return 0xffffffff }
+    let buf: [u8; 32768] = [0; 32768]
+    let attempts: u64 = 0
+    while attempts < 50 {
+        let fds: [PollFd; 1] = [PollFd { fd: fd, events: 1, revents: 0 }]
+        let ready = Linux.poll(mut fds, 1, 100) ?? 0
+        if ready <= 0 { attempts += 1; continue }
+        let from = NlAddr { family: 0, pad: 0, pid: 0, groups: 0 }
+        let flen: u32 = 12
+        let n = try { Linux.recvfrom(fd, mut buf, 0, mut from, mut flen)? } catch {
+            std.os.Errno { .. } => return 0xffffffff,
+        }
+        if n < 16 { attempts += 1; continue }
+        let len = if n > 32768 { 32768u64 } else { n.to_u64() }
+        let off: u64 = 0
+        while off + 16 <= len {
+            let mlen = read_u32(buf, off).to_u64()
+            if mlen < 16 || off + mlen > len { break }
+            let mtype = read_u16(buf, off + 4)
+            if mtype == NLMSG_ERROR && mlen >= 20 { return read_u32(buf, off + 16) }
+            if mtype == NLMSG_DONE { return 0 }
+            off += (mlen + 3) & ~3
+        }
+    }
+    0xffffffff
+}
+
+/// Send an atomic nftables batch and return the first kernel error code (0 = ok).
+fn nft_batch_code(fd: i32, ops: Vec<Vec<u8>>, expected: u64) -> u32 needs { Linux, std.os.Libc } {
+    let batch: Vec<u8> = []
+    let begin = nl_message(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, nft_batch_gen().view_of(), [])
+    batch.push_bytes(begin.view_of())
+    for op in ops { batch.push_bytes(op.view_of()) }
+    let end = nl_message(NFNL_MSG_BATCH_END, NLM_F_REQUEST, nft_batch_gen().view_of(), [])
+    batch.push_bytes(end.view_of())
+    let kernel = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let sent = try { Linux.sendto(fd, batch.view_of(), 0, kernel, 12)? } catch {
+        std.os.Errno { .. } => return 0xffffffff,
+    }
+    if sent != batch.len().to_i64() { return 0xffffffff }
+    let buf: [u8; 32768] = [0; 32768]
+    let acks: u64 = 0
+    let waited: u64 = 0
+    while acks < expected && waited < 100 {
+        let fds: [PollFd; 1] = [PollFd { fd: fd, events: 1, revents: 0 }]
+        let ready = Linux.poll(mut fds, 1, 100) ?? 0
+        if ready <= 0 { waited += 1; continue }
+        let from = NlAddr { family: 0, pad: 0, pid: 0, groups: 0 }
+        let flen: u32 = 12
+        let n = try { Linux.recvfrom(fd, mut buf, 0, mut from, mut flen)? } catch {
+            std.os.Errno { .. } => return 0xffffffff,
+        }
+        if n < 16 { waited += 1; continue }
+        let len = if n > 32768 { 32768u64 } else { n.to_u64() }
+        let off: u64 = 0
+        while off + 16 <= len {
+            let mlen = read_u32(buf, off).to_u64()
+            if mlen < 16 || off + mlen > len { break }
+            let mtype = read_u16(buf, off + 4)
+            if mtype == NLMSG_ERROR && mlen >= 20 {
+                let code = read_u32(buf, off + 16)
+                if code != 0 { return code }
+                acks += 1
+            }
+            off += (mlen + 3) & ~3
+        }
+    }
+    if acks >= expected { 0 } else { 0xffffffff }
+}
+
+fn nft_batch_send(fd: i32, ops: Vec<Vec<u8>>, expected: u64) -> bool needs { Linux, std.os.Libc } {
+    nft_batch_code(fd, ops, expected) == 0
+}
+
+/// Send one nftables operation inside a batch and return its kernel error code.
+fn nft_batch_one(message: Vec<u8>) -> u32 needs { Linux, std.os.Libc } {
+    let fd = nft_sock()
+    if fd < 0 { return 0xffffffff }
+    defer { let _ = Linux.close(fd) }
+    let batch: Vec<u8> = []
+    let begin = nl_message(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, nft_batch_gen().view_of(), [])
+    batch.push_bytes(begin.view_of())
+    batch.push_bytes(message.view_of())
+    let end = nl_message(NFNL_MSG_BATCH_END, NLM_F_REQUEST, nft_batch_gen().view_of(), [])
+    batch.push_bytes(end.view_of())
+    let kernel = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let sent = try { Linux.sendto(fd, batch.view_of(), 0, kernel, 12)? } catch {
+        std.os.Errno { .. } => return 0xffffffff,
+    }
+    if sent != batch.len().to_i64() { return 0xffffffff }
+    let buf: [u8; 8192] = [0; 8192]
+    let attempts: u64 = 0
+    while attempts < 50 {
+        let fds: [PollFd; 1] = [PollFd { fd: fd, events: 1, revents: 0 }]
+        let ready = Linux.poll(mut fds, 1, 100) ?? 0
+        if ready <= 0 { attempts += 1; continue }
+        let from = NlAddr { family: 0, pad: 0, pid: 0, groups: 0 }
+        let flen: u32 = 12
+        let n = try { Linux.recvfrom(fd, mut buf, 0, mut from, mut flen)? } catch {
+            std.os.Errno { .. } => return 0xffffffff,
+        }
+        if n < 16 { attempts += 1; continue }
+        let len = if n > 8192 { 8192u64 } else { n.to_u64() }
+        let off: u64 = 0
+        while off + 16 <= len {
+            let mlen = read_u32(buf, off).to_u64()
+            if mlen < 16 || off + mlen > len { break }
+            let mtype = read_u16(buf, off + 4)
+            if mtype == NLMSG_ERROR && mlen >= 20 { return read_u32(buf, off + 16) }
+            off += (mlen + 3) & ~3
+        }
+    }
+    0xffffffff
+}
+
+fn nft_request(kind: u16, flags: u16, payload: [u8], attrs: [u8]) -> u32 needs { Linux, std.os.Libc } {
+    let fd = nft_sock()
+    if fd < 0 { return 0xffffffff }
+    defer { let _ = Linux.close(fd) }
+    nft_send_once(fd, nl_message(kind, flags, payload, attrs))
+}
+
+fn nft_expr(name: str, data: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes(attr_str(1, name).view_of())
+    if data.len() > 0 { body.push_bytes(attr(NLA_F_NESTED | 2, data.view_of()).view_of()) }
+    attr(NLA_F_NESTED | 1, body.view_of())
+}
+
+fn nft_data_value(value: [u8]) -> Vec<u8> {
+    attr(1, value)
+}
+
+fn expr_immediate_value(dreg: u32, value: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, dreg).view_of())
+    data.push_bytes(attr(NLA_F_NESTED | 2, nft_data_value(value).view_of()).view_of())
+    nft_expr("immediate", data)
+}
+
+fn expr_immediate_verdict(code: u32) -> Vec<u8> {
+    let verdict: Vec<u8> = []
+    verdict.push_bytes(attr_u32_be(1, code).view_of())
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, 0).view_of())
+    data.push_bytes(attr(NLA_F_NESTED | 2, attr(NLA_F_NESTED | 2, verdict.view_of()).view_of()).view_of())
+    nft_expr("immediate", data)
+}
+
+fn expr_payload(dreg: u32, base: u32, offset: u32, len: u32) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, dreg).view_of())
+    data.push_bytes(attr_u32_be(2, base).view_of())
+    data.push_bytes(attr_u32_be(3, offset).view_of())
+    data.push_bytes(attr_u32_be(4, len).view_of())
+    nft_expr("payload", data)
+}
+
+fn expr_cmp(sreg: u32, op: u32, value: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, sreg).view_of())
+    data.push_bytes(attr_u32_be(2, op).view_of())
+    data.push_bytes(attr(NLA_F_NESTED | 3, nft_data_value(value).view_of()).view_of())
+    nft_expr("cmp", data)
+}
+
+fn expr_meta(dreg: u32, key: u32) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, dreg).view_of())
+    data.push_bytes(attr_u32_be(2, key).view_of())
+    nft_expr("meta", data)
+}
+
+fn expr_bitwise(mask: [u8], xor: [u8]) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, 1).view_of()) // sreg NFT_REG_1
+    data.push_bytes(attr_u32_be(2, 1).view_of()) // dreg NFT_REG_1
+    data.push_bytes(attr_u32_be(3, mask.len().to_u32()).view_of())
+    data.push_bytes(attr(NLA_F_NESTED | 4, nft_data_value(mask).view_of()).view_of())
+    data.push_bytes(attr(NLA_F_NESTED | 5, nft_data_value(xor).view_of()).view_of())
+    nft_expr("bitwise", data)
+}
+
+fn expr_masq() -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, 0).view_of())
+    nft_expr("masq", data)
+}
+
+fn expr_nat_dnat(addr_reg: u32, port_reg: u32) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_bytes(attr_u32_be(1, 1).view_of()) // NFT_NAT_DNAT
+    data.push_bytes(attr_u32_be(2, NFPROTO_IPV4.to_u32()).view_of())
+    data.push_bytes(attr_u32_be(3, addr_reg).view_of())
+    data.push_bytes(attr_u32_be(5, port_reg).view_of())
+    nft_expr("nat", data)
+}
+
+fn nft_rule_message(chain: str, exprs: Vec<u8>, comment: str) -> Vec<u8> {
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(attr_str(1, NFT_TABLE).view_of())
+    attrs.push_bytes(attr_str(2, chain).view_of())
+    if exprs.len() > 0 { attrs.push_bytes(attr(NLA_F_NESTED | 4, exprs.view_of()).view_of()) }
+    if comment != "" {
+        let userdata = std.bytes.of_str(comment)
+        attrs.push_bytes(attr(7, userdata.view_of()).view_of())
+    }
+    nl_message((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_APPEND, nft_nfgen(NFPROTO_IPV4).view_of(), attrs.view_of())
+}
+
+fn nft_delete_rule_message(chain: str, handle: u64) -> Vec<u8> {
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(attr_str(1, NFT_TABLE).view_of())
+    attrs.push_bytes(attr_str(2, chain).view_of())
+    attrs.push_bytes(attr_u64_be(3, handle).view_of())
+    nl_message((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELRULE, NLM_F_REQUEST | NLM_F_ACK, nft_nfgen(NFPROTO_IPV4).view_of(), attrs.view_of())
+}
+
+fn nft_chain_hook(num: u32, priority: i32) -> Vec<u8> {
+    let nested: Vec<u8> = []
+    nested.push_bytes(attr_u32_be(1, num).view_of())
+    nested.push_bytes(attr_u32_be(2, (priority.to_i64() + 4294967296).to_u32()).view_of())
+    attr(NLA_F_NESTED | 4, nested.view_of())
+}
+
+fn nft_newchain_message(name: str, kind: str, hook: u32, priority: i32) -> Vec<u8> {
+    let attrs: Vec<u8> = []
+    attrs.push_bytes(attr_str(1, NFT_TABLE).view_of())
+    attrs.push_bytes(attr_str(3, name).view_of())
+    attrs.push_bytes(nft_chain_hook(hook, priority).view_of())
+    attrs.push_bytes(attr_str(7, kind).view_of())
+    attrs.push_bytes(attr_u32_be(5, 1).view_of()) // policy accept
+    nl_message((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWCHAIN, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, nft_nfgen(NFPROTO_IPV4).view_of(), attrs.view_of())
+}
+
+pub fn nft_ensure_table() -> bool needs { runtime.Linux, std.os.Libc } {
+    let table_attrs = attr_str(1, NFT_TABLE)
+    let table_msg = nl_message((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWTABLE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, nft_nfgen(NFPROTO_IPV4).view_of(), table_attrs.view_of())
+    let code = nft_batch_one(table_msg)
+    if code != 0 && code != 0xffffffef { return false }
+    let chains: Vec<(str, str, u32, i32)> = [
+        (CHAIN_POSTROUTING, "nat", 4, 100),
+        (CHAIN_PREROUTING, "nat", 0, -100),
+        (CHAIN_OUTPUT, "nat", 3, -100),
+        (CHAIN_FORWARD, "filter", 2, 0),
+    ]
+    for item in chains {
+        let (name, kind, hook, priority) = item
+        let reply = nft_batch_one(nft_newchain_message(name, kind, hook, priority))
+        if reply != 0 && reply != 0xffffffef { return false }
+    }
+    true
+}
+
+fn read_u32_be(buf: [u8], at: u64) -> u32 {
+    (buf[at].to_u32() << 24) | (buf[at + 1].to_u32() << 16) | (buf[at + 2].to_u32() << 8) | buf[at + 3].to_u32()
+}
+
+fn read_u64_be_buf(buf: [u8], at: u64) -> u64 {
+    (read_u32_be(buf, at).to_u64() << 32) | read_u32_be(buf, at + 4).to_u64()
+}
+
+/// Find handles of rules in `chain` whose bytes contain `comment`.
+fn nft_rule_handles(chain: str, comment: str) -> Vec<u64> needs { Linux, std.os.Libc } {
+    let result: Vec<u64> = []
+    let fd = nft_sock()
+    if fd < 0 { return result }
+    defer { let _ = Linux.close(fd) }
+    let msg = nft_getrule_message(NFPROTO_IPV4, NFT_TABLE, chain)
+    let kernel = NlAddr { family: 16, pad: 0, pid: 0, groups: 0 }
+    let sent = try { Linux.sendto(fd, msg.view_of(), 0, kernel, 12)? } catch {
+        std.os.Errno { .. } => return result,
+    }
+    if sent != msg.len().to_i64() { return result }
+    let buf: [u8; 65536] = [0; 65536]
+    let needle = std.bytes.of_str(comment)
+    let attempts: u64 = 0
+    while attempts < 50 {
+        let fds: [PollFd; 1] = [PollFd { fd: fd, events: 1, revents: 0 }]
+        let ready = Linux.poll(mut fds, 1, 100) ?? 0
+        if ready <= 0 { attempts += 1; continue }
+        let from = NlAddr { family: 0, pad: 0, pid: 0, groups: 0 }
+        let flen: u32 = 12
+        let n = try { Linux.recvfrom(fd, mut buf, 0, mut from, mut flen)? } catch {
+            std.os.Errno { .. } => return result,
+        }
+        if n < 16 { attempts += 1; continue }
+        let len = if n > 65536 { 65536u64 } else { n.to_u64() }
+        let off: u64 = 0
+        while off + 16 <= len {
+            let mlen = read_u32(buf, off).to_u64()
+            if mlen < 16 || off + mlen > len { break }
+            let mtype = read_u16(buf, off + 4)
+            if mtype == NLMSG_ERROR {
+                let code = read_u32(buf, off + 16)
+                if code != 0 { return result }
+                return result
+            }
+            if mtype == NLMSG_DONE { return result }
+            if nft_bytes_contains(buf[off + 16..off + mlen], needle.view_of()) {
+                // Walk top-level rule attrs starting after nfgenmsg (4 bytes).
+                let p = off + 20
+                while p + 4 <= off + mlen {
+                    let alen = read_u16(buf, p).to_u64()
+                    if alen < 4 || p + alen > off + mlen { break }
+                    let atype = (read_u16(buf, p + 2) & 0x3fff).to_u64()
+                    if atype == 3 && alen >= 12 {
+                        result.push(read_u64_be_buf(buf, p + 4))
+                    }
+                    p += (alen + 3) & ~3
+                }
+            }
+            off += (mlen + 3) & ~3
+        }
+    }
+    result
+}
+
+fn nft_add_rule(chain: str, comment: str, exprs: Vec<u8>) -> bool needs { Linux, std.os.Libc } {
+    if nft_rule_comment_exists(NFPROTO_IPV4, NFT_TABLE, chain, comment) { return true }
+    let message = nft_rule_message(chain, exprs, comment)
+    let fd = nft_sock()
+    if fd < 0 { return false }
+    defer { let _ = Linux.close(fd) }
+    let ops: Vec<Vec<u8>> = [message]
+    nft_batch_code(fd, ops, 1) == 0
+}
+
+fn interface_compare(iface: str) -> Vec<u8> {
+    let padded: Vec<u8> = Vec.filled(16, 0u8)
+    let limit = if iface.len() > 15 { 15 } else { iface.len() }
+    for i in 0..limit { padded[i] = iface.byte(i) }
+    padded
+}
+
+fn parse_cidr4(subnet: str) -> Option<([u8; 4], [u8; 4])> {
+    let pair = subnet.split_once("/") ?? return .None
+    let ip = ipv4_bytes(pair.before.trim()) ?? return .None
+    let prefix = std.text.parse_u64(pair.after.trim()) ?? return .None
+    if prefix > 32 { return .None }
+    let mask: [u8; 4] = [0; 4]
+    for i in 0..4u64 {
+        let bits = if prefix <= i * 8 { 0 }
+            else if prefix >= (i + 1) * 8 { 8 }
+            else { (prefix - i * 8).to_u8() }
+        let byte: u32 = if bits == 0 { 0 } else { (255u32 << (8 - bits)) & 255 }
+        mask[i] = byte.to_u8()
+    }
+    let network: [u8; 4] = [ip[0] & mask[0], ip[1] & mask[1], ip[2] & mask[2], ip[3] & mask[3]]
+    .Some((network, mask))
+}
+
+fn port_bytes(port: u64) -> [u8; 2] {
+    [((port >> 8) & 255).to_u8(), (port & 255).to_u8()]
+}
+
+fn proto_number(proto: str) -> Option<u8> {
+    if proto == "tcp" { return .Some(6) }
+    if proto == "udp" { return .Some(17) }
+    .None
+}
+
+fn nft_add_masq_rule(subnet: str, comment: str) -> bool needs { Linux, std.os.Libc } {
+    let (network, mask) = parse_cidr4(subnet) ?? return false
+    let xor: [u8; 4] = [0; 4]
+    let exprs: Vec<u8> = []
+    exprs.push_bytes(expr_payload(1, 1, 12, 4).view_of())
+    exprs.push_bytes(expr_bitwise(mask, xor).view_of())
+    exprs.push_bytes(expr_cmp(1, 0, network).view_of())
+    exprs.push_bytes(expr_masq().view_of())
+    nft_add_rule(CHAIN_POSTROUTING, comment, exprs)
+}
+
+fn nft_add_iface_accept(comment: str, input: bool, iface: str) -> bool needs { Linux, std.os.Libc } {
+    let exprs: Vec<u8> = []
+    exprs.push_bytes(expr_meta(1, if input { 6 } else { 7 }).view_of())
+    exprs.push_bytes(expr_cmp(1, 0, interface_compare(iface)).view_of())
+    exprs.push_bytes(expr_immediate_verdict(1).view_of())
+    nft_add_rule(CHAIN_FORWARD, comment, exprs)
+}
+
+struct NftPortRule {
+    comment: str = ""
+    host_ip: str = ""
+    proto: str = ""
+    host_port: u64 = 0
+    ip: str = ""
+    container_port: u64 = 0
+}
+
+fn nft_add_dnat_rule(chain: str, rule: NftPortRule) -> bool needs { Linux, std.os.Libc } {
+    let ipb = ipv4_bytes(rule.ip) ?? return false
+    let pnum = proto_number(rule.proto) ?? return false
+    let dport = port_bytes(rule.host_port)
+    let cport = port_bytes(rule.container_port)
+    let proto_bytes: [u8; 1] = [pnum]
+    let exprs: Vec<u8> = []
+    if rule.host_ip != "" {
+        let hib = ipv4_bytes(rule.host_ip) ?? return false
+        exprs.push_bytes(expr_payload(1, 1, 16, 4).view_of())
+        exprs.push_bytes(expr_cmp(1, 0, hib).view_of())
+    }
+    exprs.push_bytes(expr_payload(1, 1, 9, 1).view_of())
+    exprs.push_bytes(expr_cmp(1, 0, proto_bytes).view_of())
+    exprs.push_bytes(expr_payload(1, 2, 2, 2).view_of())
+    exprs.push_bytes(expr_cmp(1, 0, dport).view_of())
+    exprs.push_bytes(expr_immediate_value(1, ipb).view_of())
+    exprs.push_bytes(expr_immediate_value(2, cport).view_of())
+    exprs.push_bytes(expr_nat_dnat(1, 2).view_of())
+    nft_add_rule(chain, rule.comment, exprs)
+}
+
+fn nft_add_dport_accept(comment: str, proto: str, ip: str, container_port: u64) -> bool needs { Linux, std.os.Libc } {
+    let ipb = ipv4_bytes(ip) ?? return false
+    let pnum = proto_number(proto) ?? return false
+    let cport = port_bytes(container_port)
+    let proto_bytes: [u8; 1] = [pnum]
+    let exprs: Vec<u8> = []
+    exprs.push_bytes(expr_payload(1, 1, 16, 4).view_of())
+    exprs.push_bytes(expr_cmp(1, 0, ipb).view_of())
+    exprs.push_bytes(expr_payload(1, 1, 9, 1).view_of())
+    exprs.push_bytes(expr_cmp(1, 0, proto_bytes).view_of())
+    exprs.push_bytes(expr_payload(1, 2, 2, 2).view_of())
+    exprs.push_bytes(expr_cmp(1, 0, cport).view_of())
+    exprs.push_bytes(expr_immediate_verdict(1).view_of())
+    nft_add_rule(CHAIN_FORWARD, comment, exprs)
+}
+
+pub struct NftBridgeRules {
+    pub bridge: str = ""
+    pub subnet: str = ""
+    pub nat_comment: str = ""
+    pub in_comment: str = ""
+    pub out_comment: str = ""
+}
+
+pub fn nft_add_bridge_rules(rule: NftBridgeRules) -> bool
+    needs { runtime.Linux, std.os.Libc }
+{
+    if !nft_ensure_table() { return false }
+    if !nft_add_iface_accept(rule.in_comment, true, rule.bridge) { return false }
+    if !nft_add_iface_accept(rule.out_comment, false, rule.bridge) { return false }
+    nft_add_masq_rule(rule.subnet, rule.nat_comment)
+}
+
+pub fn nft_add_port_rules(comment: str, host_ip: str, proto: str, host_port: u64, ip: str, container_port: u64) -> bool
+    needs { runtime.Linux, std.os.Libc }
+{
+    if !nft_ensure_table() { return false }
+    let rule = NftPortRule { comment: comment.clone(), host_ip: host_ip.clone(), proto: proto.clone(), host_port, ip: ip.clone(), container_port }
+    if !nft_add_dnat_rule(CHAIN_PREROUTING, rule) { return false }
+    if !nft_add_dnat_rule(CHAIN_OUTPUT, rule) { return false }
+    nft_add_dport_accept(comment, proto, ip, container_port)
+}
+
+fn nft_delete_in_chain(chain: str, comment: str) -> bool needs { Linux, std.os.Libc } {
+    let handles = nft_rule_handles(chain, comment)
+    if handles.len() == 0 { return true }
+    let ops: Vec<Vec<u8>> = []
+    for handle in handles { ops.push(nft_delete_rule_message(chain, handle)) }
+    let fd = nft_sock()
+    if fd < 0 { return false }
+    defer { let _ = Linux.close(fd) }
+    nft_batch_send(fd, ops, handles.len())
+}
+
+pub fn nft_delete_comment(comment: str) -> bool needs { runtime.Linux, std.os.Libc } {
+    let chains: Vec<str> = [CHAIN_POSTROUTING, CHAIN_PREROUTING, CHAIN_OUTPUT, CHAIN_FORWARD]
+    let ok = true
+    for chain in chains {
+        if !nft_delete_in_chain(chain, comment) { ok = false }
+    }
+    ok
+}
+
+pub fn nft_delete_bridge_rules(nat_comment: str, in_comment: str, out_comment: str) -> bool
+    needs { runtime.Linux, std.os.Libc }
+{
+    let a = nft_delete_comment(nat_comment)
+    let b = nft_delete_comment(in_comment)
+    let c = nft_delete_comment(out_comment)
+    a && b && c
+}

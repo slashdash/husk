@@ -1,0 +1,255 @@
+namespace husk
+
+const CGROUP_BASE: str = "/sys/fs/cgroup/husk"
+
+pub struct Limits {
+    pub memory: u64 = 0,
+    pub cpu_quota: u64 = 0,
+    pub pids: u64 = 0,
+    pub memory_swap: u64 = 0,
+    pub memory_swap_max: bool = false,
+    pub cpu_weight: u64 = 0,
+    pub cpuset_cpus: str = "",
+    pub cpuset_mems: str = "",
+    pub io_weight: u64 = 0,
+}
+
+struct LimitSpec {
+    memory: str = ""
+    cpus: str = ""
+    pids: str = ""
+    memory_swap: str = ""
+    cpu_shares: str = ""
+    cpuset_cpus: str = ""
+    cpuset_mems: str = ""
+    blkio_weight: str = ""
+}
+
+pub fn has_config_limits(config: ContainerConfig) -> bool {
+    has_limits(LimitSpec {
+        memory: config.memory.clone(),
+        cpus: config.cpus.clone(),
+        pids: config.pids_limit.clone(),
+        memory_swap: config.memory_swap.clone(),
+        cpu_shares: config.cpu_shares.clone(),
+        cpuset_cpus: config.cpuset_cpus.clone(),
+        cpuset_mems: config.cpuset_mems.clone(),
+        blkio_weight: config.blkio_weight.clone(),
+    })
+}
+
+priv fn has_limits(spec: LimitSpec) -> bool {
+    spec.memory != "" || spec.cpus != "" || spec.pids != "" || spec.memory_swap != "" || spec.cpu_shares != "" ||
+        spec.cpuset_cpus != "" || spec.cpuset_mems != "" || spec.blkio_weight != ""
+}
+
+fn parse_memory(raw: str) -> u64 fails { runtime.Invalid } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "" { fail runtime.Invalid { why: "empty memory limit" } }
+    let body = std.text.strip_suffix(lower, "b") ?? lower.clone()
+    let mult: u64 = if body.ends_with("k") {
+        1024
+    } else if body.ends_with("m") {
+        1024 * 1024
+    } else if body.ends_with("g") {
+        1024 * 1024 * 1024
+    } else {
+        1
+    }
+    let digits = if mult == 1 { body.clone() } else { body[0..body.len() - 1].clone() }
+    let n = std.text.parse_u64(digits) ?? fail runtime.Invalid { why: "invalid memory limit: $raw" }
+    if n == 0 { fail runtime.Invalid { why: "memory limit must be positive: $raw" } }
+    if n > std.u64.MAX / mult { fail runtime.Invalid { why: "memory limit too large: $raw" } }
+    n * mult
+}
+
+pub fn parse_size(raw: str) -> u64 fails { runtime.Invalid } { parse_memory(raw)? }
+
+fn parse_cpu(raw: str) -> u64 fails { runtime.Invalid } {
+    let text = raw.trim()
+    if text == "" { fail runtime.Invalid { why: "empty cpu limit" } }
+    let pair = text.split_once(".") ?? std.text.Pair { before: text.clone(), after: "" }
+    let whole: u64 = if pair.before == "" {
+        0
+    } else {
+        std.text.parse_u64(pair.before) ?? fail runtime.Invalid { why: "invalid cpu limit: $raw" }
+    }
+    if pair.after.len() > 5 { fail runtime.Invalid { why: "cpu limit supports up to 5 decimal places: $raw" } }
+    let frac_text = pair.after.clone()
+    while frac_text.len() < 5 { frac_text.push("0") }
+    let frac: u64 = std.text.parse_u64(frac_text) ?? fail runtime.Invalid { why: "invalid cpu limit: $raw" }
+    if whole > 1000000 { fail runtime.Invalid { why: "cpu limit too large: $raw" } }
+    let quota = whole * 100000 + frac
+    if quota < 1000 { fail runtime.Invalid { why: "cpu limit must be at least 0.01: $raw" } }
+    quota
+}
+
+priv fn parse_limits(memory: str, cpus: str, pids: str) -> Limits fails { runtime.Invalid } {
+    parse_limits_ext(LimitSpec { memory: memory.clone(), cpus: cpus.clone(), pids: pids.clone() })?
+}
+
+priv fn parse_limits_ext(spec: LimitSpec) -> Limits fails { runtime.Invalid } {
+    let memory = spec.memory
+    let cpus = spec.cpus
+    let pids = spec.pids
+    let memory_swap = spec.memory_swap
+    let cpu_shares = spec.cpu_shares
+    let cpuset_cpus = spec.cpuset_cpus
+    let cpuset_mems = spec.cpuset_mems
+    let blkio_weight = spec.blkio_weight
+    let limits = Limits {}
+    if memory != "" { limits.memory = parse_memory(memory)? }
+    if cpus != "" { limits.cpu_quota = parse_cpu(cpus)? }
+    if pids != "" {
+        let n = std.text.parse_u64(pids.trim()) ?? fail runtime.Invalid { why: "invalid pids limit: $pids" }
+        if n == 0 { fail runtime.Invalid { why: "pids limit must be positive" } }
+        limits.pids = n
+    }
+    if memory_swap != "" {
+        let raw = memory_swap.trim()
+        if raw == "-1" {
+            limits.memory_swap_max = true
+        } else {
+            let total = parse_memory(raw)?
+            if limits.memory > 0 {
+                if total < limits.memory { fail runtime.Invalid { why: "memory-swap must be at least memory" } }
+                limits.memory_swap = total - limits.memory
+            } else {
+                limits.memory_swap = total
+            }
+        }
+    }
+    if cpu_shares != "" {
+        let n = std.text.parse_u64(cpu_shares.trim()) ?? fail runtime.Invalid { why: "invalid cpu-shares: $cpu_shares" }
+        if n < 2 || n > 262144 { fail runtime.Invalid { why: "cpu-shares must be between 2 and 262144" } }
+        limits.cpu_weight = 1 + ((n - 2) * 9999) / 262142
+    }
+    if cpuset_cpus != "" {
+        if cpuset_cpus.contains(" ") || cpuset_cpus.trim() == "" { fail runtime.Invalid { why: "invalid cpuset-cpus: $cpuset_cpus" } }
+        limits.cpuset_cpus = cpuset_cpus.trim().clone()
+    }
+    if cpuset_mems != "" {
+        if cpuset_mems.contains(" ") || cpuset_mems.trim() == "" { fail runtime.Invalid { why: "invalid cpuset-mems: $cpuset_mems" } }
+        limits.cpuset_mems = cpuset_mems.trim().clone()
+    }
+    if blkio_weight != "" {
+        let n = std.text.parse_u64(blkio_weight.trim()) ?? fail runtime.Invalid { why: "invalid blkio-weight: $blkio_weight" }
+        if n < 10 || n > 1000 { fail runtime.Invalid { why: "blkio-weight must be between 10 and 1000" } }
+        limits.io_weight = 1 + ((n - 10) * 9999) / 990
+    }
+    limits
+}
+
+fn rootless_parent() -> str needs { runtime.Linux } {
+    let uid = runtime.Linux.uid()
+    "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service"
+}
+
+/// Base cgroup directory for husk containers. Rootful uses the top-level
+/// husk cgroup; rootless uses the systemd-delegated user service cgroup.
+pub fn cgroup_root() -> str needs { std.sys.Env, runtime.Linux } {
+    if runtime.Linux.uid() == 0 { return CGROUP_BASE }
+    let override = std.sys.Env.var("HUSK_CGROUP_ROOT") ?? ""
+    if override != "" { return override }
+    "${rootless_parent()}/husk"
+}
+
+pub fn cgroup_path(name: str) -> str needs { std.sys.Env, runtime.Linux } {
+    "${cgroup_root()}/$name"
+}
+
+fn enable_one(path: str, controller: str) -> bool needs { std.os.Libc } {
+    try {
+        runtime.write_control(path, "+$controller\n")?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+
+pub fn cgroup_setup(name: str, limits: Limits)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, runtime.Linux }
+    fails { runtime.Invalid, std.sys.IoError }
+{
+    if limits.memory == 0 && limits.cpu_quota == 0 && limits.pids == 0 &&
+        limits.memory_swap == 0 && !limits.memory_swap_max && limits.cpu_weight == 0 &&
+        limits.cpuset_cpus == "" && limits.cpuset_mems == "" && limits.io_weight == 0 { return }
+    let rootless = runtime.Linux.uid() != 0
+    let base = cgroup_root()
+    if rootless {
+        let parent = rootless_parent()
+        let controllers = std.sys.Fs.read_text("$parent/cgroup.controllers") ?? ""
+        let needed: Vec<str> = []
+        if limits.memory > 0 || limits.memory_swap > 0 || limits.memory_swap_max { needed.push("memory") }
+        if limits.cpu_quota > 0 || limits.cpu_weight > 0 { needed.push("cpu") }
+        if limits.pids > 0 { needed.push("pids") }
+        if limits.cpuset_cpus != "" || limits.cpuset_mems != "" { needed.push("cpuset") }
+        if limits.io_weight > 0 { needed.push("io") }
+        for want in needed {
+            if !controllers.split_whitespace().contains(want) {
+                fail runtime.Invalid { why: "rootless cgroup limit requires delegated controller '$want' (controllers: $controllers)" }
+            }
+        }
+        for want in needed { let _ = enable_one("$parent/cgroup.subtree_control", want) }
+        if !(std.sys.Fs.exists(base) ?? false) {
+            let created = try {
+                std.sys.Fs.create_dir_mode(base, 493)?
+                true
+            } catch {
+                std.sys.IoError { kind, path } => false,
+            }
+            if !created && !(std.sys.Fs.exists(base) ?? false) {
+                fail runtime.Invalid { why: "cannot create rootless cgroup directory $base (enable systemd user cgroup delegation)" }
+            }
+        }
+    } else if !(std.sys.Fs.exists(base) ?? false) {
+        std.sys.Fs.create_dir_mode(base, 493)?
+    }
+    if !rootless {
+        for controller in ["memory", "cpu", "pids", "cpuset", "io"] {
+            let _ = enable_one("/sys/fs/cgroup/cgroup.subtree_control", controller)
+        }
+    }
+    for controller in ["memory", "cpu", "pids", "cpuset", "io"] {
+        let _ = enable_one("$base/cgroup.subtree_control", controller)
+    }
+    let path = cgroup_path(name)
+    if std.sys.Fs.exists(path) ?? false {
+        let _ = try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("husk: warning: cannot remove stale cgroup $path: $kind"),
+        }
+        if std.sys.Fs.exists(path) ?? false { fail runtime.Invalid { why: "stale cgroup still exists: $path" } }
+    }
+    std.sys.Fs.create_dir_mode(path, 493)?
+    let _ = try {
+        if limits.memory > 0 { runtime.write_control("$path/memory.max", "${limits.memory}\n")? }
+        if limits.memory_swap_max {
+            runtime.write_control("$path/memory.swap.max", "max\n")?
+        } else if limits.memory_swap > 0 || limits.memory > 0 {
+            runtime.write_control("$path/memory.swap.max", "${limits.memory_swap}\n")?
+        }
+        if limits.cpu_quota > 0 { runtime.write_control("$path/cpu.max", "${limits.cpu_quota} 100000\n")? }
+        if limits.cpu_weight > 0 { runtime.write_control("$path/cpu.weight", "${limits.cpu_weight}\n")? }
+        if limits.pids > 0 { runtime.write_control("$path/pids.max", "${limits.pids}\n")? }
+        if limits.cpuset_cpus != "" { runtime.write_control("$path/cpuset.cpus", "${limits.cpuset_cpus}\n")? }
+        if limits.cpuset_mems != "" { runtime.write_control("$path/cpuset.mems", "${limits.cpuset_mems}\n")? }
+        if limits.io_weight > 0 { runtime.write_control("$path/io.weight", "default ${limits.io_weight}\n")? }
+        true
+    } catch {
+        std.os.Errno { code } => {
+            cgroup_cleanup(name)
+            fail runtime.Invalid { why: "cannot apply cgroup limits: errno $code" }
+        },
+    };
+}
+
+pub fn cgroup_cleanup(name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, runtime.Linux } {
+    let path = cgroup_path(name)
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("husk: warning: cannot remove cgroup $path: $kind"),
+    }
+}

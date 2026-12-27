@@ -1,0 +1,443 @@
+namespace husk
+
+const OCI_MANIFEST_TYPE: str = "application/vnd.oci.image.manifest.v1+json"
+const OCI_TAR_TYPE: str = "application/vnd.oci.image.layer.v1.tar"
+const OCI_GZIP_TYPE: str = "application/vnd.oci.image.layer.v1.tar+gzip"
+const OCI_CONFIG_TYPE: str = "application/vnd.oci.image.config.v1+json"
+const MAX_IMAGE_ARCHIVE_BYTES: u64 = 17179869184
+const MAX_ARCHIVE_ENTRIES: u64 = 100000
+const MAX_ARCHIVE_MANIFESTS: u64 = 256
+const MAX_ARCHIVE_TAGS: u64 = 64
+const MAX_ARCHIVE_PATH_BYTES: u64 = 16777216
+const MAX_ARCHIVE_LAYER_BYTES: u64 = 2147483648
+const MAX_ARCHIVE_CONFIG_BYTES: u64 = 16777216
+const MAX_ARCHIVE_MANIFEST_BYTES: u64 = 8388608
+
+fn ia_get(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? .Null
+}
+
+fn ia_strs(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match ia_get(obj, key) {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Str { value } => out.push(value.clone()),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn archive_flush(fd: i32, out: Vec<u8>) -> bool needs { runtime.Linux } {
+    if out.len() == 0 { return true }
+    runtime.write_all_fd(fd, out.view_of())
+}
+
+fn flush_vec(fd: i32, mut out: Vec<u8>) -> bool needs { runtime.Linux } {
+    if out.len() == 0 { return true }
+    let ok = runtime.write_all_fd(fd, out.view_of())
+    out.clear()
+    ok
+}
+
+fn decompress_layer_to_file(src: str, dst: str, id: str) -> u64
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let in_fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let out_fd = try {
+        std.os.open(dst, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 384)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, dst),
+    }
+    let out_raw = std.os.into_raw(move out_fd)
+    let size = try {
+        std.compress.gzip.decompress_fd(in_fd.borrow(), 2147483648, |chunk: [u8]| -> bool {
+            runtime.write_all_fd(out_raw, chunk)
+        })?
+    } catch {
+        err => {
+            let _ = err;
+            let _ = runtime.Linux.close(out_raw);
+            fail oci.Invalid { why: "cannot decompress layer: $id" }
+        },
+    }
+    let _ = runtime.Linux.close(out_raw)
+    size
+}
+
+fn stream_layer_to_tar(mut writer: tar.Writer, tar_fd: i32, layer_name: str, path: str, size: u64, mut out: Vec<u8>)
+    needs { std.sys.Fs, runtime.Linux }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        writer.begin_entry(tar.Header.file(layer_name, size), mut out)?
+    } catch {
+        err => { let _ = err; fail oci.Invalid { why: "cannot write layer header: $layer_name" } },
+    }
+    if !flush_vec(tar_fd, mut out) { fail oci.Invalid { why: "cannot write layer header: $layer_name" } }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let remaining = size
+    while remaining > 0 {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk)?
+        if n == 0 { fail oci.Invalid { why: "short layer data: $path" } }
+        if n > remaining { fail oci.Invalid { why: "layer changed while exporting: $path" } }
+        try {
+            writer.write_data(chunk.view_of(), mut out)?
+        } catch {
+            err => { let _ = err; fail oci.Invalid { why: "cannot write layer data: $layer_name" } },
+        }
+        remaining -= n
+        if out.len() > 131072 && !flush_vec(tar_fd, mut out) {
+            fail oci.Invalid { why: "cannot write layer data: $layer_name" }
+        }
+    }
+    try {
+        writer.end_entry(mut out)?
+    } catch {
+        err => { let _ = err; fail oci.Invalid { why: "cannot finish layer: $layer_name" } },
+    }
+    if !flush_vec(tar_fd, mut out) { fail oci.Invalid { why: "cannot finish layer: $layer_name" } }
+}
+
+/// Write one or more local images to a Docker-format `manifest.json` tar archive.
+pub fn save_docker_images(store: str, normalized_names: Vec<str>, repo_tags: Vec<str>, dest: str)
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let fd = try {
+        let f = std.os.open(dest, 0x241, 420)?
+        std.os.into_raw(move f)
+    } catch {
+        std.os.Errno { code } => fail oci.Invalid { why: "cannot create image archive: errno $code" },
+    }
+    defer { let _ = runtime.Linux.close(fd) }
+    save_docker_images_fd(store, normalized_names, repo_tags, fd, dest)?
+}
+
+/// Stream a Docker image archive to an existing descriptor. The descriptor is
+/// not closed by this function.
+pub fn save_docker_images_fd(store: str, normalized_names: Vec<str>, repo_tags: Vec<str>, fd: i32, workspace_base: str)
+    needs { std.sys.Fs, std.os.Libc, runtime.Linux }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let root = std.sys.Fs.resolve(store)?
+    let parent_dir = std.path.parent(workspace_base) ?? "."
+    let temp = try { std.os.temp_dir(if parent_dir == "" { "." } else { parent_dir }, "layers")? } catch {
+        std.os.Errno { code } => fail oci.Invalid { why: "cannot create layer workspace: errno $code" },
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let writer = tar.Writer.new()
+    let out: Vec<u8> = []
+    let manifest_rows: Vec<str> = []
+    for idx in 0..normalized_names.len() {
+        let normalized = normalized_names[idx]
+        let tag = repo_tags[idx]
+        let inspect = bpack.inspect(store, normalized)?
+        let info = std.json.decode<std.json.Value>(inspect) ?? fail oci.Invalid { why: "invalid inspect output" }
+        let manifests = ia_get(info, "manifests")
+        let entry = match manifests {
+            .List { items } => {
+                if items.len() == 0 { fail oci.Invalid { why: "image has no manifest: $normalized" } }
+                items.get(0).clone()
+            },
+            _ => fail oci.Invalid { why: "image has no manifests: $normalized" },
+        }
+        let manifest_obj = ia_get(entry, "manifest")
+        let config_obj = ia_get(entry, "config")
+        let config_text = std.json.encode(config_obj)
+        let config_bytes = config_text.into_bytes().into_vec()
+        let config_id = oci.digest(config_bytes.view_of())
+        let config_name = "$config_id.json"
+        try {
+            writer.write_entry(tar.Header.file(config_name, config_bytes.len()), config_bytes.view_of(), mut out)?
+        } catch {
+            err => { let _ = err; fail oci.Invalid { why: "cannot write image archive config" } },
+        }
+        if !archive_flush(fd, out) { fail oci.Invalid { why: "cannot write image archive config" } }
+        out.clear()
+        let layer_rows: Vec<str> = []
+        let layers = ia_get(manifest_obj, "layers")
+        match layers {
+            .List { items } => {
+                for li in 0..items.len() {
+                    let desc = items.get(li)
+                    let digest = json_field_str(desc, "digest", "")
+                    let media = json_field_str(desc, "mediaType", "")
+                    let id = std.text.strip_prefix(digest, "sha256:") ?? fail oci.Invalid { why: "invalid layer digest: $digest" }
+                    let blob_path = "$root/$normalized/blobs/sha256/$id"
+                    let layer_name = "layer_${idx}_${li}/layer.tar"
+                    if media.contains("gzip") {
+                        let tmp_layer = "$temp/layer-$idx-$li.tar"
+                        let layer_size = decompress_layer_to_file(blob_path, tmp_layer, id)?
+                        stream_layer_to_tar(mut writer, fd, layer_name, tmp_layer, layer_size, mut out)?
+                    } else {
+                        let info = std.sys.Fs.lstat(blob_path)?
+                        if !(info.kind is .File) { fail oci.Invalid { why: "layer is not a regular file: $id" } }
+                        stream_layer_to_tar(mut writer, fd, layer_name, blob_path, info.len, mut out)?
+                    }
+                    layer_rows.push(std.json.encode(layer_name))
+                }
+            },
+            _ => fail oci.Invalid { why: "image has no layers: $normalized" },
+        }
+        manifest_rows.push("{\"Config\":${std.json.encode(config_name)},\"RepoTags\":[${std.json.encode(tag)}],\"Layers\":[${std.text.join(layer_rows, ",")}]}")
+    }
+    let manifest_text = "[${std.text.join(manifest_rows, ",")}]"
+    let manifest_bytes = manifest_text.into_bytes().into_vec()
+    try {
+        writer.write_entry(tar.Header.file("manifest.json", manifest_bytes.len()), manifest_bytes.view_of(), mut out)?
+    } catch {
+        err => { let _ = err; fail oci.Invalid { why: "cannot write manifest.json" } },
+    }
+    if !archive_flush(fd, out) { fail oci.Invalid { why: "cannot write manifest.json" } }
+    out.clear()
+    try {
+        writer.finish(mut out)?
+    } catch {
+        err => { let _ = err; fail oci.Invalid { why: "cannot finish image archive" } },
+    }
+    if !archive_flush(fd, out) { fail oci.Invalid { why: "cannot finish image archive" } }
+}
+
+@derive(Copy)
+struct ArchiveEntry {
+    start: u64 = 0,
+    size: u64 = 0,
+}
+
+struct ImportBlob {
+    tmp: str = "",
+    digest: str = "",
+    size: u64 = 0,
+    gzip: bool = false,
+}
+
+struct ArchiveImage {
+    config_path: str = "",
+    layer_paths: Vec<str> = [],
+    tags: Vec<str> = [],
+}
+
+fn is_gzip(bytes: [u8]) -> bool {
+    bytes.len >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+}
+
+fn scan_archive(fd: std.os.Fd, file_size: u64) -> Map<str, ArchiveEntry>
+    needs { std.sys.Fs } fails { oci.Invalid, std.sys.IoError }
+{
+    let reader = tar.Reader.with_options(tar.Options.standard())
+    let files: Map<str, ArchiveEntry> = Map.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let entries: u64 = 0
+    let path_bytes: u64 = 0
+    let ended = false
+    loop {
+        let step = try { reader.next()? } catch { err => fail oci.Invalid { why: "malformed image archive" } }
+        match step {
+            .NeedMore => {
+                chunk.clear()
+                let n = std.sys.Fs.read_some(fd, mut chunk)?
+                if n == 0 {
+                    reader.finish()
+                } else {
+                    reader.push(chunk.view_of())
+                }
+            },
+            .Entry(h) => {
+                entries += 1
+                if entries > MAX_ARCHIVE_ENTRIES { fail oci.Invalid { why: "image archive has too many entries" } }
+                if h.kind is .Regular {
+                    if files.contains(h.path) { fail oci.Invalid { why: "duplicate archive entry: ${h.path}" } }
+                    if h.path.len > MAX_ARCHIVE_PATH_BYTES - path_bytes { fail oci.Invalid { why: "image archive paths too large" } }
+                    path_bytes += h.path.len
+                    let at = reader.offset()
+                    if at > file_size || h.size > file_size - at { fail oci.Invalid { why: "short archive entry: ${h.path}" } }
+                    files.insert(h.path.clone(), ArchiveEntry { start: at, size: h.size })
+                }
+            },
+            .Data { .. } | .EntryEnd => (),
+            .End => {
+                ended = true
+                break
+            },
+        }
+    }
+    if !ended { fail oci.Invalid { why: "truncated image archive" } }
+    try { reader.expect_end()? } catch { err => fail oci.Invalid { why: "malformed image archive" } }
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk)?
+        if n == 0 { break }
+        for i in 0..chunk.len() {
+            if chunk.byte(i) != 0 { fail oci.Invalid { why: "nonzero data after image archive" } }
+        }
+    }
+    files
+}
+
+fn read_archive_bytes(fd: std.os.Fd, entry: ArchiveEntry, max_bytes: u64, name: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { oci.Invalid, std.sys.IoError }
+{
+    if entry.size > max_bytes { fail oci.Invalid { why: "archive entry exceeds size limit: $name" } }
+    let out = std.bytes.Bytes.with_capacity(entry.size)
+    let got: u64 = 0
+    while got < entry.size {
+        let want = if entry.size - got > 65536 { 65536 } else { entry.size - got }
+        let n = std.sys.Fs.read_at(fd, entry.start + got, want, mut out)?
+        if n == 0 || n > want { fail oci.Invalid { why: "short archive entry: $name" } }
+        got += n
+    }
+    out.into_vec()
+}
+
+fn import_entry(src_fd: std.os.Fd, name: str, entry: ArchiveEntry, move tmp: str, max_bytes: u64) -> ImportBlob
+    needs { std.sys.Fs, std.os.Libc } fails { oci.Invalid, std.sys.IoError }
+{
+    if entry.size > max_bytes { fail oci.Invalid { why: "archive entry exceeds size limit: $name" } }
+    let out_fd = try {
+        std.os.open(tmp, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 384)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, tmp),
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let h = std.crypto.Sha256.new()
+    let got: u64 = 0
+    let gzip = false
+    while got < entry.size {
+        let want = if entry.size - got > 65536 { 65536 } else { entry.size - got }
+        chunk.clear()
+        let n = std.sys.Fs.read_at(src_fd, entry.start + got, want, mut chunk)?
+        if n == 0 || n > want { fail oci.Invalid { why: "short archive entry: $name" } }
+        if got == 0 && n >= 2 { gzip = is_gzip(chunk.view_of()) }
+        h.update(chunk.view_of())
+        std.sys.Fs.write_all(out_fd, chunk.view_of())?
+        got += n
+    }
+    ImportBlob { tmp, digest: std.enc.hex_32(h.finish()), size: entry.size, gzip }
+}
+
+fn copy_blob_atomic(src: str, dst: str, token: str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let tmp = "$dst.$token.tmp"
+    let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try {
+        std.sys.Fs.copy_file(src, tmp)?
+        std.sys.Fs.rename(tmp, dst)?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+}
+
+/// Import all images from a Docker `manifest.json` tar archive into the bpack
+/// OCI store without loading the archive or its layers into memory. The
+/// archive is scanned once for validated entry offsets, then referenced
+/// configs/layers are streamed through a temporary workspace with incremental
+/// SHA-256. Returns the loaded RepoTags.
+pub fn load_docker_image(store: str, src: str) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc }
+    fails { oci.Invalid, std.sys.IoError }
+{
+    let info = std.sys.Fs.lstat(src)?
+    if !(info.kind is .File) || info.len > MAX_IMAGE_ARCHIVE_BYTES {
+        fail oci.Invalid { why: "image archive is not a regular file within the size limit" }
+    }
+    let fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !(opened.kind is .File) || opened.len != info.len {
+        fail oci.Invalid { why: "image archive changed while opening" }
+    }
+    let files = scan_archive(fd, info.len)?
+    let manifest_entry = files.get("manifest.json") ?? fail oci.Invalid { why: "archive has no manifest.json" }
+    let manifest_bytes = read_archive_bytes(fd, manifest_entry, MAX_ARCHIVE_MANIFEST_BYTES, "manifest.json")?
+    let manifest_text = std.text.from_utf8_slice(manifest_bytes.view_of()) ?? fail oci.Invalid { why: "invalid manifest.json" }
+    let manifest = std.json.decode<std.json.Value>(manifest_text) ?? fail oci.Invalid { why: "invalid manifest.json" }
+    let entries = match manifest {
+        .List { items } => items,
+        _ => fail oci.Invalid { why: "manifest.json must be an array" },
+    }
+    if entries.len() > MAX_ARCHIVE_MANIFESTS { fail oci.Invalid { why: "too many manifests in image archive" } }
+    let images: Vec<ArchiveImage> = []
+    for i in 0..entries.len() {
+        let item = entries.get(i)
+        let config_path = json_field_str(item, "Config", "")
+        if config_path == "" { fail oci.Invalid { why: "archive manifest has no config" } }
+        let config_entry = files.get(config_path) ?? fail oci.Invalid { why: "archive is missing config: $config_path" }
+        if config_entry.size > MAX_ARCHIVE_CONFIG_BYTES { fail oci.Invalid { why: "archive config exceeds size limit" } }
+        let layer_paths = ia_strs(item, "Layers")
+        if layer_paths.len() > 512 { fail oci.Invalid { why: "too many layers in image archive" } }
+        for path in layer_paths {
+            let layer_entry = files.get(path) ?? fail oci.Invalid { why: "archive is missing layer: $path" }
+            if layer_entry.size > MAX_ARCHIVE_LAYER_BYTES { fail oci.Invalid { why: "archive layer exceeds size limit: $path" } }
+        }
+        let tags = ia_strs(item, "RepoTags")
+        if tags.len() > MAX_ARCHIVE_TAGS { fail oci.Invalid { why: "too many tags in image archive" } }
+        if tags.len() == 0 { continue }
+        images.push(ArchiveImage { config_path, layer_paths, tags })
+    }
+    std.sys.Fs.make_dir_all(store)?
+    std.sys.Fs.make_dir_all("$store/.cache")?
+    let temp = try { std.os.temp_dir("$store/.cache", "import")? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "$store/.cache"),
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(temp) }
+    let token = std.path.file_name(temp) ?? "import"
+    let imported: Map<str, ImportBlob> = Map.new()
+    let loaded: Vec<str> = []
+    for image in images {
+        if !imported.contains(image.config_path) {
+            let entry = files.get(image.config_path) ?? fail oci.Invalid { why: "archive is missing config: ${image.config_path}" }
+            let tmp = "$temp/entry-${imported.len()}"
+            let blob = import_entry(fd, image.config_path, entry, move tmp, MAX_ARCHIVE_CONFIG_BYTES)?
+            imported.insert(image.config_path.clone(), blob)
+        }
+        for path in image.layer_paths {
+            if imported.contains(path) { continue }
+            let entry = files.get(path) ?? fail oci.Invalid { why: "archive is missing layer: $path" }
+            let tmp = "$temp/entry-${imported.len()}"
+            let blob = import_entry(fd, path, entry, move tmp, MAX_ARCHIVE_LAYER_BYTES)?
+            imported.insert(path.clone(), blob)
+        }
+        let config_blob = imported.get(image.config_path) ?? fail oci.Invalid { why: "archive config was not imported" }
+        let layer_descs: Vec<str> = []
+        for path in image.layer_paths {
+            let b = imported.get(path) ?? fail oci.Invalid { why: "archive layer was not imported" }
+            let media = if b.gzip { OCI_GZIP_TYPE.clone() } else { OCI_TAR_TYPE.clone() }
+            layer_descs.push("{\"mediaType\":${std.json.encode(media)},\"digest\":\"sha256:${b.digest}\",\"size\":${b.size}}")
+        }
+        let oci_manifest = "{\"schemaVersion\":2,\"mediaType\":\"$OCI_MANIFEST_TYPE\",\"config\":{\"mediaType\":\"$OCI_CONFIG_TYPE\",\"digest\":\"sha256:${config_blob.digest}\",\"size\":${config_blob.size}},\"layers\":[${std.text.join(layer_descs, ",")}]}"
+        let manifest_bytes = oci_manifest.into_bytes().into_vec()
+        let manifest_id = oci.digest(manifest_bytes.view_of())
+        for tag in image.tags {
+            let normalized = bpack.image_name(tag)?
+            let dir = "$store/$normalized"
+            std.sys.Fs.make_dir_all("$dir/blobs/sha256")?
+            copy_blob_atomic(config_blob.tmp, "$dir/blobs/sha256/${config_blob.digest}", token)?
+            std.sys.Fs.write("$dir/blobs/sha256/$manifest_id", manifest_bytes)?
+            for path in image.layer_paths {
+                let b = imported.get(path) ?? fail oci.Invalid { why: "archive layer was not imported" }
+                copy_blob_atomic(b.tmp, "$dir/blobs/sha256/${b.digest}", token)?
+            }
+            std.sys.write_text("$dir/oci-layout", oci.LAYOUT)?
+            std.sys.Fs.write("$dir/index.json", oci.image_index(normalized, manifest_id, manifest_bytes.len()).into_bytes().into_vec())?
+            loaded.push(tag.clone())
+        }
+    }
+    loaded
+}
