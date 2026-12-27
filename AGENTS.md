@@ -3,7 +3,7 @@
 ## Project shape
 - Blood 0.0.25 workspace (`workspace.blood`). CLI/lifecycle/daemon: `apps/husk/`; runtime namespace/launcher/init: `lib/runtime/`.
 - Reuse vendored `lib/bpack`/`lib/oci` from `anomalyco/bpack` for image, OCI, and build logic; `pkg/` is copied from Blood 0.0.25. Keep local patches compatible with Blood 0.0.25.
-- `README.md` is the user/API/CLI reference; `DOCKER_COMPARISON.md` tracks Docker feature gaps; `NOTES.md` tracks open hardening/network follow-ups. Update docs when behavior changes. `artifacts/` is ignored review output; do not commit it.
+- `README.md` is the concise user/API/CLI reference; `DOCKER_COMPARISON.md` tracks Docker feature gaps; `NOTES.md` tracks open hardening/network follow-ups. Keep them current when behavior changes. `assets/` holds branding; `artifacts/` is ignored review output and must not be committed.
 
 ## Build and verify
 ```sh
@@ -26,7 +26,7 @@ python3 scripts/bench-compare.py --bin target/husk --runs 10 --warmup 2
 ## Integration prerequisites
 - `scripts/integration-rootless.sh target/husk`: ordinary user; needs `uidmap` + `/etc/subuid`/`/etc/subgid`; Ubuntu 24.04+ needs `sudo ./scripts/install-userns-profile.sh target/husk` (path is baked into `/etc/apparmor.d/husk`; re-run if the binary path changes).
 - `scripts/integration-docker.sh target/husk`: stock `docker` CLI; temp daemon tests Docker CLI 29 BuildKit/buildx shim, legacy `DOCKER_BUILDKIT=0` `/build`, API flows, and Compose when available.
-- `scripts/integration.sh target/husk`: rootful test (needs sudo; exit `77` = namespaces blocked). `scripts/integration-nft.sh` exercises in-Blood nftables live in a user+network namespace; `integration-native.sh`, `integration-push.sh`, `integration-deploy.sh` cover native lifecycle/fs, push/ranged pull, and deploy/proxy/TLS.
+- `scripts/integration.sh target/husk`: rootful test (needs sudo; exit `77` = namespaces blocked). `scripts/integration-nft.sh` exercises in-Blood nftables live in a user+network namespace; `scripts/integration-native.sh`, `scripts/integration-push.sh`, and `scripts/integration-deploy.sh` cover native lifecycle/fs, push/ranged pull, and deploy/proxy/TLS.
 - Rootless integrations need `pasta`/`slirp4netns` in `PATH` for bridge/port tests. Optional unpacked helpers live in untracked `target/test-tools/`; prepend `target/test-tools/usr/bin` or `target/test-tools/slirp-bin` to `PATH`.
 - `blood test lib/bpack/worker_tests.blood` can fail with `cannot map build user: errno 1` when unprivileged user namespaces are restricted for the test runner; that is a host restriction, not a build bug.
 - Test work dirs live under `target/` (not `/tmp`, which may be tmpfs) so overlayfs is exercised. Set `HUSK_ROOTFS=extract` to force the extracted fallback.
@@ -36,11 +36,11 @@ python3 scripts/bench-compare.py --bin target/husk --runs 10 --warmup 2
 ### Filesystem, descriptors, and bounds
 - `std.sys.Fs.write` is atomic temp+rename; never use it for `/proc` or cgroupfs. Use `runtime.write_control` or direct `open`/`write_all`.
 - Raw sockets take `SOCK_CLOEXEC`; launcher calls `close_range` before container setup/exec. Forked supervisors, TTY relays, log relays, and build/registry/`RUN` workers must close inherited descriptors/locks (`close_inherited_fds`, `close_inherited_except`, `close_extra_fds`). Log/health outputs use `O_NOFOLLOW`.
-- Keep bounded/no-follow reads everywhere (`read_text_bounded*`, `read_regular_bounded_nofollow`): state/config/network/health ≤ 4 MiB, Dockerfile ≤ 16 MiB, security-opt files ≤ 1 MiB before chroot; daemon headers 64 KiB/256 lines and body 256 MiB (`HUSK_MAX_REQUEST_BYTES`); proxy headers 64 KiB/128 lines and Content-Length-only bodies 8 MiB; reject ambiguous HTTP framing and enforce header/body timeouts.
+- Keep bounded/no-follow reads everywhere (`read_text_bounded*`, `read_regular_bounded_nofollow`): state/config/network/health ≤ 4 MiB, Dockerfile ≤ 16 MiB, security-opt files ≤ 1 MiB before chroot; daemon headers 64 KiB/256 lines and body 256 MiB (`HUSK_MAX_REQUEST_BYTES`); proxy headers 64 KiB/128 lines and Content-Length-only bodies 8 MiB; reject ambiguous HTTP framing and enforce header/body timeouts. Proxy responses stream in 16 KiB chunks for both HTTP and TLS; never buffer whole backend responses.
 - bpack limits live in `lib/bpack/oci.blood` (`MAX_LAYER_BYTES`, `MAX_LAYERS`, `MAX_METADATA_BYTES`, `MAX_CONFIG_BYTES`, `MAX_LAYER_ENTRIES`, `MAX_TREE_*`). Do not raise limits without preserving streaming/bounded reads. Build/extract paths reject duplicate normalized paths, traversal, and symlink parents; archives cap at 200k build-context entries and strip setuid/setgid bits.
 - Keep image/blob paths streamed: `image_archive` load scans offsets and imports referenced blobs through a temp workspace with incremental SHA-256; save streams layers in 64 KiB chunks; `bpack` blob verify/copy/export, layer unpack/pack, build-context writes, and registry push use bounded chunks. Pull uses ranged 4 MiB GETs when available and a bounded fallback otherwise. Do not reintroduce whole-layer reads.
-- `events.jsonl` is appended through direct fd/`write_all` in `events.blood`; never replace with atomic whole-file writes. Logs/events use 64 KiB bounded tails with inode-aware rotation/truncation detection; event records cap at 8 MiB.
-- Detached non-TTY logs rotate `.1`..`.N` (`log_driver` `json-file`/`local`/`none`, `log_max_files` 1..1000); `none` uses `/dev/null`; `logs prune` removes backups. Bridge host sync files are rewritten **in place** to preserve running bind-mount inodes.
+- `events.jsonl` is appended through direct fd/`write_all` in `events.blood`; never replace with atomic whole-file writes. Logs/events share 64 KiB bounded tails (`tail.blood`) with inode-aware rotation/truncation detection; event records cap at 8 MiB.
+- Detached non-TTY logs rotate `.1`..`.N` (`log_driver` `json-file`/`local`/`none`, `log_max_files` 1..1000); `none` uses `/dev/null`, and `logs prune` removes backups. Append descriptors are validated (`O_NOFOLLOW`/`O_APPEND`/`O_CLOEXEC`, regular file, single link) on open/rotation; if rotation fails the relay drains without growing the full file. Bridge host sync files are rewritten **in place** to preserve running bind-mount inodes.
 
 ### Sandbox, process identity, and lifecycle
 - Root and bind mounts are remounted `MS_NOSUID|MS_NODEV`; `--read-only` remounts root read-only. Workloads run with empty capability sets, `no_new_privs`, and locked `SECBIT_NOROOT|SECBIT_NOROOT_LOCKED`. Preserve this in `enter_root`/`exec_stage`.
