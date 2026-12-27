@@ -32,6 +32,13 @@ fn exec_stage(target: ProcessId, cwd: str, argv: Vec<str>, env: Vec<str>, user: 
         let _ = Linux.close(root_fd)
         fail Invalid { why: "container process changed during exec" }
     }
+    // Host-networked containers share the helper's network namespace. Joining
+    // it again works for root but fails with EPERM for rootless helpers, which
+    // lack CAP_SYS_ADMIN in the initial user namespace that owns the host
+    // netns. Compare the pinned namespace fds and skip the redundant setns.
+    let self_net = std.sys.Fs.read_link("/proc/self/ns/net") ?? ""
+    let target_net = std.sys.Fs.read_link("/proc/self/fd/${net_fd}") ?? ""
+    let skip_net_join = self_net != "" && self_net == target_net
     // Rootful containers share the init user namespace; joining the current
     // user namespace again returns EINVAL and can be skipped.
     let _ = try {
@@ -46,7 +53,9 @@ fn exec_stage(target: ProcessId, cwd: str, argv: Vec<str>, env: Vec<str>, user: 
     let _ = Linux.setns(mnt_fd, 0x00020000)?
     let _ = Linux.setns(uts_fd, 0x04000000)?
     let _ = Linux.setns(ipc_fd, 0x08000000)?
-    let _ = Linux.setns(net_fd, 0x40000000)?
+    if !skip_net_join {
+        let _ = Linux.setns(net_fd, 0x40000000)?
+    }
     let _ = Linux.setns(pid_fd, 0x20000000)?
     let _ = Linux.close(user_fd)
     let _ = Linux.close(mnt_fd)

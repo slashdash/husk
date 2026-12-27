@@ -35,7 +35,7 @@ cleanup() {
     if [ -n "$host_server" ]; then kill -9 "$host_server" 2>/dev/null || true; fi
     if [ -n "$host_server6" ]; then kill -9 "$host_server6" 2>/dev/null || true; fi
     if [ -n "${HUSK_HOME:-}" ] && [ -x "$BIN" ]; then
-        for c in bsvc bsvc6 bpeer bcli bpeer6 bcli6 lpeer lpeer6 lcli mntheld rcg rttyexec rexec rhealth rlog rnet1 rnet2 rconc; do
+        for c in bsvc bsvc6 bpeer bcli bpeer6 bcli6 lpeer lpeer6 lcli mntheld rcg rttyexec rexec rhealth rlog rnet1 rnet2 rconc hexec; do
             "$BIN" stop "$c" >/dev/null 2>&1 || true
             "$BIN" rm -f "$c" >/dev/null 2>&1 || true
         done
@@ -97,6 +97,14 @@ case "$host_out" in
     ifaces=*) ;;
     *) echo "FAIL: --network host output mismatch: $host_out" >&2; exit 1 ;;
 esac
+step="rootless host-network exec and health command"
+"$BIN" run -d --name hexec --network host --health-cmd /hello --health-interval 100ms --health-timeout 1s --health-retries 2 husk-rootless:local -- /hello sleep >/dev/null || { echo "FAIL: host-network exec container run failed" >&2; exit 1; }
+wait_until 200 0.05 grep -q '"status":"running"' "$HUSK_HOME/containers/hexec/state.json" || true
+out=$("$BIN" exec hexec -- /hello 2>"$work/exec_err") || { echo "FAIL: rootless host-network exec failed" >&2; cat "$work/exec_err" >&2; exit 1; }
+printf '%s\n' "$out" | grep -q '^hello pid=' || { echo "FAIL: rootless host-network exec output mismatch: $out" >&2; exit 1; }
+wait_until 200 0.05 grep -q '"status":"healthy"' "$HUSK_HOME/containers/hexec/health.json" || true
+grep -q '"status":"healthy"' "$HUSK_HOME/containers/hexec/health.json" 2>/dev/null || { echo "FAIL: host-network health command did not become healthy" >&2; cat "$HUSK_HOME/containers/hexec/health.json" >&2 || true; exit 1; }
+"$BIN" stop hexec >/dev/null; "$BIN" rm hexec >/dev/null
 net_helper=""
 if command -v pasta >/dev/null 2>&1; then net_helper="pasta"
 elif command -v slirp4netns >/dev/null 2>&1; then net_helper="slirp4netns"
